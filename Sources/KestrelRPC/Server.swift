@@ -48,6 +48,8 @@ struct Server {
     let out: Output
     let bridge: HostToolBridge
     let providerID: String
+    /// The provider as the host names it (`--provider-label`): what models and messages say, and what `set_model` takes.
+    let providerLabel: String
     let useAnthropicHelper: Bool
     let allowHostTools: Bool
     let sessionID: String
@@ -152,7 +154,7 @@ struct Server {
             return
         case "get_capabilities":
             respond(id: id, command: "get_capabilities", data: [
-                "engine": "kestrel", "protocolVersion": 1, "provider": providerID,
+                "engine": "kestrel", "protocolVersion": 1, "provider": providerLabel,
                 "forkSession": thread.snapshot().sessionFile != nil,
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
@@ -242,8 +244,8 @@ struct Server {
             else if providerID == "deepseek" { levels += ModelCatalog.thinkingLevels(for: thread.snapshot().model) }
             respond(id: id, command: "get_available_thinking_levels", data: ["levels": levels])
         case .setModel(let provider, let modelId):
-            guard provider == providerID, !modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                respond(id: id, command: "set_model", success: false, error: "Select a model on \(providerID); relaunch to change provider")
+            guard provider == providerID || provider == providerLabel, !modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                respond(id: id, command: "set_model", success: false, error: "Select a model on \(providerLabel); relaunch to change provider")
                 return
             }
             thread.setModel(modelId)
@@ -397,7 +399,7 @@ struct Server {
                 return Transcript.assistant(
                     thinking: thinking, text: text, calls: calls, stopReason: stopReason, errorMessage: errorMessage,
                     usage: usage, cost: usage.flatMap { Pricing.cost(for: $0, model: model) }, api: api,
-                    provider: providerID, model: model, at: time, arguments: arguments(for:))
+                    provider: providerLabel, model: model, at: time, arguments: arguments(for:))
             }
 
             func openMessage() {
@@ -557,7 +559,7 @@ struct Server {
 
     private func modelObject(_ id: String) -> [String: Any] {
         if providerID == "deepseek", let info = ModelCatalog.model(id: id) { return modelObject(info) }
-        var object: [String: Any] = ["id": id, "provider": providerID, "name": id, "reasoning": false,
+        var object: [String: Any] = ["id": id, "provider": providerLabel, "name": id, "reasoning": false,
                                      "api": "openai-completions", "contextWindow": contextWindow, "maxTokens": maxOutput]
         if providerID == "anthropic", useAnthropicHelper {
             object["api"] = "anthropic-messages"
@@ -594,7 +596,7 @@ struct Server {
             "reasoning": info.supportsThinking,
             "input": info.supportsImages ? ["text", "image"] : ["text"],
             "thinkingLevelMap": levelMap(info.thinkingLevels),
-            "provider": providerID,
+            "provider": providerLabel,
             "contextWindow": info.contextWindow,
             "maxTokens": info.maxOutputTokens,
         ]
@@ -690,6 +692,7 @@ struct Launch {
     var model = ProcessInfo.processInfo.environment["HARNESS_MODEL"] ?? "deepseek-flash"
     var baseURL = URL(string: "https://api.deepseek.com")!
     var providerID: String?
+    var providerLabel: String?
     var apiKey = ""
     var useChatGPT = false
     var useAnthropicHelper = false
@@ -740,6 +743,9 @@ struct Launch {
                 guard let name = next("--provider") else { optionError("missing provider") }
                 launch.providerID = name
                 launch.useChatGPT = launch.providerID == "openai"
+            case "--provider-label":
+                guard let label = next("--provider-label"), !label.isEmpty else { optionError("missing provider label") }
+                launch.providerLabel = label
             case "--no-session": noSession = true
             case "--no-tools": launch.noTools = true; launch.noBuiltins = true
             case "--no-builtin-tools": launch.noBuiltins = true
@@ -826,7 +832,7 @@ struct Launch {
 }
 
 /// Kestrel's RPC server as a library, so an app can serve a thread from its own executable.
-public enum KestrelRPC {
+public enum KestrelServer {
     /// Whether `arguments` (without the program name) are Codemode's request to run its worker in this executable.
     public static func isWorkerLaunch(_ arguments: [String]) -> Bool {
         #if os(macOS)
@@ -939,10 +945,11 @@ public enum KestrelRPC {
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
         Server(
             thread: thread,
-            transcript: Transcript(session: session, provider: launch.providerID ?? "deepseek", model: launch.model),
+            transcript: Transcript(session: session, provider: launch.providerLabel ?? launch.providerID ?? "deepseek", model: launch.model),
             out: out,
             bridge: bridge,
             providerID: launch.providerID ?? "deepseek",
+            providerLabel: launch.providerLabel ?? launch.providerID ?? "deepseek",
             useAnthropicHelper: launch.useAnthropicHelper,
             allowHostTools: !launch.noTools,
             sessionID: launch.sessionID,

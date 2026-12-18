@@ -1,3 +1,3 @@
 import KestrelRPC
 
-await KestrelRPC.main(arguments: Array(CommandLine.arguments.dropFirst()))
+await KestrelServer.main(arguments: Array(CommandLine.arguments.dropFirst()))
