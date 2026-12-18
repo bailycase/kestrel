@@ -368,6 +368,11 @@ launch to the server too: check `KestrelServer.isWorkerLaunch(arguments)` before
 starting anything else. `--provider-label NAME` makes models, messages and
 `set_model` use the host's own name for the provider.
 
+Started with the single argument `--list-models`, the server prints the models
+of every provider that is set up on this Mac as one JSON object
+(`{"version":1,"models":[{"provider","id","name","reasoning","thinkingLevels","images"}]}`)
+and exits, for a host's model picker.
+
 `SessionStore.fork` copies through a chosen record into a new session ID,
 preserving the transcript and checkpoints up to that point without changing
 the source.

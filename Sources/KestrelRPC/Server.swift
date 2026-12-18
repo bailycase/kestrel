@@ -299,6 +299,23 @@ struct Server {
                 }
                 return
             }
+            if providerID == "anthropic", useAnthropicHelper, let helper = AnthropicCredentialHelper.installed() {
+                catalogRequests.enter()
+                Task {
+                    defer { catalogRequests.leave() }
+                    // The thread's own model stays offered when the list can't be read.
+                    let listed = (try? await helper.models()) ?? []
+                    var models = listed.map { item in
+                        var model = modelObject(item.id)
+                        model["name"] = item.displayName ?? item.id
+                        return model
+                    }
+                    let current = thread.snapshot().model
+                    if !listed.contains(where: { $0.id == current }) { models.insert(modelObject(current), at: 0) }
+                    respond(id: id, command: "get_available_models", data: ["models": models])
+                }
+                return
+            }
             #endif
             let models = providerID == "deepseek" ? ModelCatalog.known.map(modelObject) : [modelObject(thread.snapshot().model)]
             respond(id: id, command: "get_available_models", data: ["models": models])
@@ -846,10 +863,39 @@ public enum KestrelServer {
         #endif
     }
 
+    #if os(macOS)
+    /// Prints the models of every provider that is set up on this Mac, as one JSON object, and exits: for a host's model
+    /// picker. A provider whose list can't be read is left out; nothing here signs in or prompts.
+    static func listModels() async -> Never {
+        let levels = ["low", "medium", "high", "max"]
+        var models: [[String: Any]] = []
+        if let helper = AnthropicCredentialHelper.installed(), await helper.ready(), let listed = try? await helper.models() {
+            models += listed.map { ["provider": "anthropic", "id": $0.id, "name": $0.displayName ?? $0.id, "reasoning": true,
+                                    "thinkingLevels": levels, "images": true] }
+        }
+        let chatGPT = ChatGPTAccount()
+        if (try? await chatGPT.localPlanAuthorized()) == true, let listed = try? await chatGPT.models() {
+            models += listed.map { ["provider": "openai", "id": $0.slug, "name": $0.displayName, "reasoning": true,
+                                    "thinkingLevels": levels, "images": true] }
+        }
+        let environment = ProcessInfo.processInfo.environment
+        if let route = try? ProviderRoute(name: "deepseek", base: nil, key: nil, environment: environment), !route.key.isEmpty {
+            models += ModelCatalog.known.map { info in
+                ["provider": "deepseek", "id": info.id, "name": info.name, "reasoning": info.supportsThinking,
+                 "thinkingLevels": info.thinkingLevels, "images": info.supportsImages, "contextWindow": info.contextWindow]
+            }
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: ["version": 1, "models": models], options: .sortedKeys)) ?? Data("{}".utf8)
+        FileHandle.standardOutput.write(data + Data([10]))
+        exit(0)
+    }
+    #endif
+
     /// Serves one thread on stdin and stdout until stdin closes, then exits. `arguments` are harness-rpc's flags.
     public static func main(arguments: [String]) async -> Never {
         #if os(macOS)
         if isWorkerLaunch(arguments) { CodemodeWorker.run() }
+        if arguments == ["--list-models"] { await listModels() }
         #endif
         let launch = Launch.parse(arguments)
         if !launch.useChatGPT && !launch.useAnthropicHelper && launch.providerID != "gemini" && launch.apiKey.isEmpty {
