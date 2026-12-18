@@ -1,0 +1,254 @@
+#if os(macOS)
+import AgentCore
+import Darwin
+import Foundation
+
+public struct CodemodeTool: Tool, ScriptInputTool {
+    private var tools: [String: any Tool]
+
+    package func includingHostTools(_ approved: [any Tool]) -> Self {
+        var copy = self
+        for tool in approved { copy.tools[tool.name] = tool }
+        return copy
+    }
+    private let shouldStop: @Sendable () -> Bool
+
+    public init(workspaceTools: [any Tool], shouldStop: @escaping @Sendable () -> Bool = { false }) {
+        self.tools = Dictionary(workspaceTools.compactMap { tool -> (String, any Tool)? in
+            // Deliberately exclude shell, subagents, and dynamically registered tools.
+            guard tool is ReadTool || tool is SearchTool || tool is WriteTool || tool is EditTool
+                || tool is ReadOutputTool else { return nil }
+            return (tool.name, tool)
+        }, uniquingKeysWith: { first, _ in first })
+        self.shouldStop = shouldStop
+    }
+
+    public let name = "codemode"
+    public let requiresExclusiveTurn = true
+    public var description: String {
+        let signatures = [
+            "read": "read({path, from?, offset?, limit?}) — start at first line containing literal from (80 lines by default) or 1-based offset. Use from to jump straight to a definition.",
+            "search": "search({pattern, path?, glob?, context?}) — regex matches with file and line",
+            "edit": "edit({path, old_string, new_string, replace_all?}) or edit({path, edits: [{old_string, new_string, replace_all?}]}) — exact replacements",
+            "write": "write({path, content}) — create or replace a file. In JS template strings escape inner backticks, including in comments and docstrings.",
+            "read_output": "read_output({call_id, offset?, limit?}) — page spilled output by 1-based line",
+        ]
+        return """
+        Use this tool for file work. Run an async JavaScript function body; call codemode alone in the turn.
+        Use await for dependencies and Promise.all or Promise.allSettled for independent reads.
+        Combine related calls when you can decide the next step from the result in JavaScript.
+        Calls return text or reject on errors. Use text(value), console.log, or return to show only what matters.
+        No direct filesystem, shell, network, or timers. Use shell separately for builds and tests.
+        """ + "\n" + tools.keys.sorted().compactMap { name in signatures[name].map { "tools." + $0 } ?? "tools.\(name)(args) — see registered \(name) tool" }.joined(separator: "\n")
+    }
+    public var parameters: JSONValue {
+        ["type": .string("object"), "properties": ["script": ["type": .string("string")],
+                                                  "timeout_ms": ["type": .string("integer"),
+                                                                 "description": .string("100 to 300000; default 30000")]],
+         "required": [.string("script")]]
+    }
+
+    public func call(arguments: JSONValue) async throws -> ToolOutput {
+        guard let script = arguments["script"]?.stringValue, !script.isEmpty, script.utf8.count <= 64 * 1024 else {
+            throw ToolError.invalidArguments("script must be 1 to 65536 UTF-8 bytes")
+        }
+        let timeout = arguments["timeout_ms"]?.doubleValue ?? 30_000
+        guard timeout.isFinite, timeout >= 100, timeout <= 300_000 else {
+            throw ToolError.invalidArguments("timeout_ms must be between 100 and 300000")
+        }
+        return try await run(script, timeout: Int64(timeout))
+    }
+
+    private struct Start: Encodable { let script: String; let names: [String] }
+    private struct Frame: Decodable {
+        struct Call: Decodable { let id: Int; let name: String; let arguments: String }
+        let done: Bool
+        let error: String?
+        let output: String
+        let calls: [Call]
+    }
+    private struct Reply: Encodable { let id: Int; let error: Bool; let content: String }
+
+    private func run(_ script: String, timeout: Int64) async throws -> ToolOutput {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(timeout)
+        // Restricted environments can hide the bundle metadata from Foundation.
+        guard let executable = Bundle.main.executableURL else {
+            throw ToolError.failed("could not resolve the codemode worker executable")
+        }
+        let worker = Process()
+        worker.executableURL = executable
+        worker.arguments = [CodemodeWorker.argument]
+        worker.environment = [:]
+        worker.currentDirectoryURL = URL(fileURLWithPath: "/")
+        let input = Pipe(), output = Pipe()
+        worker.standardInput = input
+        worker.standardOutput = output
+        worker.standardError = FileHandle.nullDevice
+        let writer = input.fileHandleForWriting
+        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw ToolError.failed("could not configure codemode worker pipe")
+        }
+        try Task.checkCancellation()
+        try worker.run()
+        defer {
+            if worker.isRunning { worker.terminate() }
+            try? writer.close()
+        }
+
+        let reader = output.fileHandleForReading
+        return try await withThrowingTaskGroup(of: ToolOutput.self) { group in
+            group.addTask {
+                try await withTaskCancellationHandler {
+                    try await exchange(script, reader: reader, writer: writer)
+                } onCancel: {
+                    // Stop JavaScript and unblock pipe I/O even while a host tool is still unwinding.
+                    if worker.isRunning { worker.terminate() }
+                }
+            }
+            group.addTask {
+                while true {
+                    try await clock.sleep(until: min(deadline, clock.now + .milliseconds(25)))
+                    if shouldStop() { throw CancellationError() }
+                    if clock.now >= deadline {
+                        throw ToolError.failed("codemode timed out after \(timeout) ms")
+                    }
+                    guard worker.isRunning else { continue }
+                    var info = proc_taskinfo()
+                    let size = Int32(MemoryLayout<proc_taskinfo>.size)
+                    if proc_pidinfo(worker.processIdentifier, PROC_PIDTASKINFO, 0, &info, size) == size,
+                       info.pti_resident_size > 256 * 1024 * 1024 {
+                        throw ToolError.failed("codemode worker exceeded its 256 MiB resident memory budget")
+                    }
+                }
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
+    private func exchange(_ script: String, reader: FileHandle, writer: FileHandle) async throws -> ToolOutput {
+        let lines = AsyncThrowingStream<Data, Error> { stream in
+            DispatchQueue.global(qos: .utility).async {
+                defer { try? reader.close() }
+                do {
+                    var buffer = Data()
+                    var scanned = 0
+                    var chunk = [UInt8](repeating: 0, count: 65536)
+                    // Read once per wake-up. FileHandle.read(upToCount:) can wait to
+                    // fill the buffer while the worker is waiting for our reply.
+                    while true {
+                        let count = Darwin.read(reader.fileDescriptor, &chunk, chunk.count)
+                        if count == 0 { break }
+                        if count < 0 {
+                            if errno == EINTR { continue }
+                            throw ToolError.failed("could not read codemode worker output")
+                        }
+                        buffer.append(contentsOf: chunk[..<count])
+                        if buffer.count > 2 * 1024 * 1024 + 1 { throw ToolError.failed("codemode frame too large") }
+                        // Scan each partial frame only once, even when it spans many pipe reads.
+                        while let lf = buffer[scanned...].firstIndex(of: 10) {
+                            stream.yield(Data(buffer[..<lf]))
+                            buffer = Data(buffer[buffer.index(after: lf)...])
+                            scanned = 0
+                        }
+                        scanned = buffer.count
+                    }
+                    stream.finish()
+                } catch { stream.finish(throwing: error) }
+            }
+        }
+        func send(_ frame: some Encodable) throws {
+            try Task.checkCancellation()
+            var bytes = try JSONEncoder().encode(frame)
+            bytes.append(10)
+            try writer.write(contentsOf: bytes)
+        }
+        try send(Start(script: script, names: tools.keys.sorted()))
+
+        var callCount = 0
+        var changedRoot: URL?
+        for try await data in lines {
+            try Task.checkCancellation()
+            let frame = try JSONDecoder().decode(Frame.self, from: data)
+            if frame.done {
+                let output = frame.output.isEmpty ? "" : "\n" + frame.output
+                if let error = frame.error { return .error("Script failed: \(error)" + output) }
+                // Leave the script's payload intact, including JSON return values.
+                if let root = changedRoot, Self.missingGitMetadata(root) {
+                    return .text("Script completed. No .git metadata found in the working directory or its parents." + output)
+                }
+                return .text("Script completed" + output)
+            }
+            guard !frame.calls.isEmpty else { throw ToolError.failed("script is waiting without any pending tool calls") }
+            guard frame.calls.count <= 8, callCount + frame.calls.count <= 128,
+                  frame.calls.enumerated().allSatisfy({ $0.element.id == callCount + $0.offset + 1 }) else {
+                throw ToolError.failed("invalid codemode tool batch")
+            }
+            callCount += frame.calls.count
+            let replies: [Reply]
+            if frame.calls.count == 1 {
+                replies = [await invoke(frame.calls[0])]
+            } else if frame.calls.contains(where: { tools[$0.name]?.isMutating == true }) {
+                // Serialize mixed batches so a mutation cannot race a sibling read or edit.
+                var ordered: [Reply] = []
+                for call in frame.calls {
+                    try Task.checkCancellation()
+                    ordered.append(await invoke(call))
+                }
+                replies = ordered
+            } else {
+                let parallelLanes = frame.calls.count
+                replies = await withTaskGroup(of: Reply.self) { group in
+                    for call in frame.calls { group.addTask { await invoke(call, parallelLanes: parallelLanes) } }
+                    var completed: [Reply] = []
+                    for await reply in group { completed.append(reply) }
+                    return completed.sorted { $0.id < $1.id }
+                }
+            }
+            for (call, reply) in zip(frame.calls, replies) where !reply.error && changedRoot == nil {
+                if let write = tools[call.name] as? WriteTool {
+                    changedRoot = write.workspace.root
+                } else if let edit = tools[call.name] as? EditTool, reply.content.hasPrefix("edited ") {
+                    changedRoot = edit.workspace.root
+                }
+            }
+            try send(replies)
+        }
+        try Task.checkCancellation()
+        throw ToolError.failed("codemode worker exited without a result")
+    }
+
+    private static func missingGitMetadata(_ root: URL) -> Bool {
+        guard getenv("GIT_DIR") == nil else { return false }
+        var directory = root.resolvingSymlinksInPath()
+        while true {
+            // Worktrees can have a .git file. Only ENOENT establishes absence.
+            if access(directory.appendingPathComponent(".git").path, F_OK) == 0 || errno != ENOENT { return false }
+            if directory.path == "/" { return true }
+            directory.deleteLastPathComponent()
+        }
+    }
+
+    private func invoke(_ call: Frame.Call, parallelLanes: Int = 1) async -> Reply {
+        do {
+            try Task.checkCancellation()
+            guard let tool = tools[call.name] else { throw ToolError.failed("tool is not available in codemode") }
+            guard call.arguments.utf8.count <= 256 * 1024,
+                  case .object(let fields) = try JSONValue.parse(call.arguments) else {
+                throw ToolError.invalidArguments("expected a bounded JSON object")
+            }
+            if shouldStop() { throw CancellationError() }
+            var context = ToolContext.silent
+            context.parallelLanes = parallelLanes
+            let result = try await tool.call(arguments: .object(fields), context: context)
+            let prefix = result.content.utf8.prefix(64 * 1024)
+            let content = String(decoding: prefix, as: UTF8.self)
+                + (prefix.count < result.content.utf8.count ? "\n[tool output truncated]" : "")
+            return Reply(id: call.id, error: result.isError, content: content)
+        } catch {
+            return Reply(id: call.id, error: true, content: String(String(describing: error).prefix(2048)))
+        }
+    }
+}
+#endif

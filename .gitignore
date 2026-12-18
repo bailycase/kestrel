@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+results/
+__pycache__/
+.env
+*.harness-session
+.DS_Store

@@ -1,0 +1,255 @@
+#if os(macOS)
+import Foundation
+
+/// Stateless Responses transport for the documented ChatGPT plan route.
+/// Kestrel owns the conversation, the call results, and the local tools.
+package struct OpenAIResponsesProvider: ChatProvider {
+    private let accessToken: @Sendable () async throws -> String
+    private let session: URLSession
+    private static let endpoint = URL(string: "https://api.openai.com/v1/responses")!
+    static let toolNamespace = "workspace"
+
+    private let fast: Bool
+
+    package init(account: ChatGPTAccount = ChatGPTAccount(), fast: Bool = false) {
+        self.init(accessToken: { try await account.accessToken() }, session: ChatGPTHTTP.session, fast: fast)
+    }
+
+    init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, fast: Bool = false) {
+        self.fast = fast
+        self.accessToken = accessToken
+        self.session = session
+    }
+
+    private func requestBody(_ request: ChatRequest) throws -> Data {
+        var items: [JSONValue] = []
+        var scriptCalls = Set<String>()
+        for message in request.messages {
+            switch message {
+            case .user(let text):
+                items.append(["role": .string("user"), "content": .string(text)])
+            case .userImages(let text, let images):
+                var content: [JSONValue] = text.isEmpty ? [] : [["type": .string("input_text"), "text": .string(text)]]
+                content += images.map { ["type": .string("input_image"),
+                                         "image_url": .string("data:\($0.mimeType);base64,\($0.data)")] }
+                items.append(["role": .string("user"), "content": .array(content)])
+            case .assistant(let turn):
+                if let output = turn.responsesOutput {
+                    items += output
+                    // A journal may contain both legacy JSON and native text calls.
+                    for item in output where item["type"] == .string("custom_tool_call") {
+                        if let id = item["call_id"]?.stringValue { scriptCalls.insert(id) }
+                    }
+                } else {
+                    // Histories from the Chat Completions transport are still usable.
+                    if !turn.text.isEmpty {
+                        items.append(["role": .string("assistant"), "content": .string(turn.text)])
+                    }
+                    items += turn.toolCalls.map { ["type": .string("function_call"), "call_id": .string($0.id),
+                                                    "name": .string($0.name), "arguments": .string($0.arguments)] }
+                }
+            case .tool(let result):
+                let type = scriptCalls.remove(result.callID) != nil ? "custom_tool_call_output" : "function_call_output"
+                items.append(["type": .string(type), "call_id": .string(result.callID),
+                              "output": .string(result.content)])
+            }
+        }
+        var body: [String: JSONValue] = ["model": .string(request.model), "input": .array(items),
+                                         "store": .bool(false), "stream": .bool(true)]
+        if fast { body["service_tier"] = .string("priority") }
+        if let system = request.systemPrompt, !system.isEmpty { body["instructions"] = .string(system) }
+        if !request.tools.isEmpty {
+            let functions: [JSONValue] = request.tools.map {
+                if $0.acceptsRawScript {
+                    return ["type": .string("custom"), "name": .string($0.name), "description": .string($0.description),
+                            "format": ["type": .string("text")]]
+                }
+                return ["type": .string("function"), "name": .string($0.name), "description": .string($0.description),
+                 "parameters": $0.parameters, "strict": .bool(false)]
+            }
+            body["tools"] = [["type": .string("namespace"), "name": .string(Self.toolNamespace),
+                               "description": .string("Kestrel's local coding tools"), "tools": .array(functions)]]
+        }
+        if let level = request.thinkingLevel {
+            let effort: String
+            switch level {
+            case "off": effort = "none"
+            case "max": effort = "xhigh"
+            default: effort = level
+            }
+            body["reasoning"] = ["effort": .string(effort)]
+        }
+        return try JSONEncoder().encode(JSONValue.object(body))
+    }
+
+    package func stream(_ request: ChatRequest) -> AsyncThrowingStream<ProviderEvent, Error> {
+        AsyncThrowingStream { output in
+            let work = Task {
+                do {
+                    let token = try await accessToken()
+                    try Task.checkCancellation()
+                    var http = URLRequest(url: Self.endpoint)
+                    http.httpMethod = "POST"
+                    http.httpBody = try requestBody(request)
+                    http.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    http.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    http.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    let (bytes, response) = try await session.bytes(for: http)
+                    let bodyTask = bytes.task
+                    defer { bodyTask.cancel() }
+                    guard let status = response as? HTTPURLResponse else { throw ProviderError.stream("no HTTP response") }
+                    guard status.statusCode == 200 else {
+                        let receivedHeadersAt = ContinuousClock.now
+                        let cutoff = Task {
+                            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                            bodyTask.cancel()
+                        }
+                        defer { cutoff.cancel() }
+                        var body = Data()
+                        do {
+                            for try await byte in bytes {
+                                body.append(byte)
+                                if body.count == 4_096 { break }
+                            }
+                        } catch { /* The HTTP status is still authoritative. */ }
+                        try Task.checkCancellation()
+                        let error = (try? JSONValue.parse(body))?["error"]
+                        let seconds = status.statusCode == 429
+                            ? status.value(forHTTPHeaderField: "Retry-After").flatMap {
+                                OpenAIProvider.rateLimitDelay($0, elapsedSinceHeaders: .now - receivedHeadersAt)
+                            } : nil
+                        throw Self.responseError(error, status: status.statusCode, retryAfter: seconds,
+                                                 requestID: status.value(forHTTPHeaderField: "x-request-id"))
+                    }
+                    var reader = ResponsesStream(scriptNames: Set(request.tools.filter(\.acceptsRawScript).map(\.name)))
+                    for try await line in bytes.lines {
+                        try Task.checkCancellation()
+                        for event in try reader.consume(line) { output.yield(event) }
+                        if reader.completed {
+                            output.finish()
+                            return
+                        }
+                    }
+                    throw ProviderError.stream("Responses stream ended without response.completed")
+                } catch is CancellationError {
+                    output.finish(throwing: CancellationError())
+                } catch let error as URLError {
+                    output.finish(throwing: error.code == .cancelled ? CancellationError()
+                                  : ProviderError.transport("OpenAI request failed (\(error.code.rawValue))"))
+                } catch {
+                    output.finish(throwing: error)
+                }
+            }
+            output.onTermination = { _ in work.cancel() }
+        }
+    }
+
+    static func responseError(_ error: JSONValue?, status: Int? = nil, retryAfter: Double? = nil,
+                              requestID: String? = nil) -> ProviderError {
+        let code = error?["code"]?.stringValue ?? ""
+        let trace = requestID.flatMap { id -> String? in
+            guard id.hasPrefix("req_"), id.utf8.count <= 80,
+                  id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 })
+            else { return nil }
+            return " (request \(id))"
+        } ?? ""
+        switch code {
+        case "subscription_sharing_usage_limit_exceeded":
+            // A plan quota is not a transient rate limit. Do not send another turn.
+            return .server(status: status ?? 429, body: "ChatGPT plan usage limit reached. See https://chatgpt.com/settings/usage." + trace)
+        case "subscription_sharing_user_not_eligible":
+            return .unauthorized(status: status ?? 403, body: "This account or workspace cannot use its ChatGPT plan in Kestrel." + trace)
+        case "subscription_sharing_invalid_user":
+            return .unauthorized(status: status ?? 401, body: "Sign in again with `kestrel login openai`." + trace)
+        case "subscription_sharing_unsupported_capability":
+            return .server(status: status ?? 400, body: "This model or feature is not available with ChatGPT plan usage." + trace)
+        case "subscription_sharing_route_not_supported":
+            return .unauthorized(status: status ?? 403, body: "OpenAI did not accept this request on the ChatGPT plan route." + trace)
+        case "context_length_exceeded":
+            return .contextOverflow(status: status ?? 400, body: code + trace)
+        default:
+            // Do not echo arbitrary response bodies; an upstream may echo supplied data.
+            let safe = !code.isEmpty && code.utf8.count <= 80 && code.utf8.allSatisfy { (97...122).contains($0) || $0 == 95 }
+                ? code : "OpenAI Responses request failed"
+            if let status { return ProviderError.http(status: status, body: safe + trace, retryAfter: retryAfter) }
+            return .stream(safe + trace)
+        }
+    }
+}
+
+struct ResponsesStream {
+    let scriptNames: Set<String>
+    private(set) var completed = false
+
+    mutating func consume(_ line: String) throws -> [ProviderEvent] {
+        guard !completed, line.hasPrefix("data:") else { return [] }
+        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        if payload == "[DONE]" { return [] }
+        guard let event = try? JSONValue.parse(payload), let type = event["type"]?.stringValue else {
+            throw ProviderError.stream("invalid Responses event")
+        }
+        switch type {
+        case "response.output_text.delta", "response.refusal.delta":
+            return event["delta"]?.stringValue.map { [.textDelta($0)] } ?? []
+        case "response.failed":
+            throw OpenAIResponsesProvider.responseError(event["response"]?["error"])
+        case "error":
+            throw OpenAIResponsesProvider.responseError(event["error"] ?? event)
+        case "response.incomplete":
+            throw ProviderError.stream("OpenAI returned an incomplete response; no tool calls were executed")
+        case "response.completed":
+            guard let response = event["response"], response["status"]?.stringValue == "completed",
+                  case .array(let items) = response["output"] else { throw ProviderError.stream("invalid completed response") }
+            var text = ""
+            var calls: [ToolCall] = []
+            var ids = Set<String>()
+            for item in items {
+                switch item["type"]?.stringValue {
+                case "function_call", "custom_tool_call":
+                    guard let id = item["call_id"]?.stringValue, !id.isEmpty, ids.insert(id).inserted,
+                          let name = item["name"]?.stringValue, !name.isEmpty,
+                          item["status"] == nil || item["status"] == .string("completed"),
+                          item["namespace"] == nil || item["namespace"] == .string(OpenAIResponsesProvider.toolNamespace) else {
+                        throw ProviderError.stream("invalid tool call in completed response")
+                    }
+                    let args: String
+                    if item["type"] == .string("custom_tool_call") {
+                        guard scriptNames.contains(name), let script = item["input"]?.stringValue else {
+                            throw ProviderError.stream("invalid script tool call")
+                        }
+                        args = String(decoding: try JSONEncoder().encode(["script": script]), as: UTF8.self)
+                    } else {
+                        guard !scriptNames.contains(name), let json = item["arguments"]?.stringValue else {
+                            throw ProviderError.stream("invalid function tool call")
+                        }
+                        args = json
+                    }
+                    calls.append(.init(id: id, name: name, arguments: args))
+                case "message":
+                    guard item["role"]?.stringValue == "assistant", case .array(let content) = item["content"] else {
+                        throw ProviderError.stream("invalid message in completed response")
+                    }
+                    for part in content {
+                        if part["type"]?.stringValue == "output_text" { text += part["text"]?.stringValue ?? "" }
+                        if part["type"]?.stringValue == "refusal" { text += part["refusal"]?.stringValue ?? "" }
+                    }
+                case "reasoning": break // Preserve the encrypted item verbatim, not as visible prose.
+                default: throw ProviderError.stream("unexpected item in completed response")
+                }
+            }
+            var turn = AssistantTurn(text: text, toolCalls: calls, finishReason: calls.isEmpty ? .stop : .toolCalls)
+            turn.responsesOutput = items
+            let metering = response["usage"]
+            var usage: Usage?
+            if let input = metering?["input_tokens"]?.intValue, let generated = metering?["output_tokens"]?.intValue,
+               input >= 0, generated >= 0 {
+                let cached = metering?["input_tokens_details"]?["cached_tokens"]?.intValue ?? 0
+                if cached >= 0 && cached <= input { usage = .init(inputTokens: input, outputTokens: generated, cacheHitTokens: cached) }
+            }
+            completed = true
+            return [.done(turn: turn, usage: usage)]
+        default: return []
+        }
+    }
+}
+#endif

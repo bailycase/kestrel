@@ -1,0 +1,38 @@
+#if os(macOS) || os(Linux)
+
+import Foundation
+import AgentCore
+
+/// Exposes one tool from an MCP server as a harness tool. Arguments pass
+/// through untouched; the server's text content comes back as the result.
+public struct MCPToolAdapter: Tool {
+    public let name: String
+    public let description: String
+    public let parameters: JSONValue
+
+    /// An MCP tool can change anything the server can, so it is mutating.
+    public var isMutating: Bool { true }
+
+    private let client: MCPClient
+    private let remoteName: String
+
+    public init(client: MCPClient, tool: MCPTool) {
+        self.client = client
+        self.remoteName = tool.name
+        self.name = tool.name
+        self.description = tool.description.isEmpty
+            ? "An MCP tool named \(tool.name)."
+            : tool.description
+        self.parameters = tool.inputSchema
+    }
+
+    public func call(arguments: JSONValue) async throws -> ToolOutput {
+        do {
+            return .text(try await client.callTool(name: remoteName, arguments: arguments))
+        } catch {
+            return .error("Error: MCP tool \(remoteName) failed: \(error)")
+        }
+    }
+}
+
+#endif
