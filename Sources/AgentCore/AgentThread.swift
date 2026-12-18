@@ -63,6 +63,8 @@ public enum ThreadError: Error, Equatable {
 public enum ThreadEvent: Sendable {
     case runStarted
     case turnStarted
+    /// A user message entered the conversation: the prompt that starts a run, a queued one, or a steer the loop took.
+    case userMessage(Message)
     case textDelta(String)
     case reasoningDelta(String)
     case toolCallStarted(index: Int, id: String, name: String)
@@ -341,6 +343,7 @@ public final class AgentThread: @unchecked Sendable {
                 while let current = prompt {
                     continuation.yield(.runStarted)
                     continuation.yield(.turnStarted)
+                    continuation.yield(.userMessage(current))
                     self.save(.userMessage(current), to: continuation)
 
                     let (base, config, tools, scoped) = lock.withLock {
@@ -390,6 +393,7 @@ public final class AgentThread: @unchecked Sendable {
                             continuation.yield(.toolOutput(callID: callID, chunk: chunk))
                         case .userMessage(let message):
                             self.record([message], usage: nil)
+                            continuation.yield(.userMessage(message))
                         case .toolFinished(let message):
                             self.record([.tool(message)], usage: nil)
                             continuation.yield(.toolFinished(message))

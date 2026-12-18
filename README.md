@@ -281,7 +281,8 @@ read session files directly need to support Kestrel's `.harness-session` format.
 ```
 
 Flags: `--session-dir`, `--session-id`, `--cwd`, `--model`, `--thinking`,
-`--skills <dir>`, `--subagents`, `--mcp "<command>"`.
+`--skills <dir>`, `--subagents`, `--mcp "<command>"`, `--system-prompt-file`,
+`--append-system-prompt-file`.
 
 Commands: `prompt`, `abort`, `steer`, `follow_up`, `clear_queue`, `get_state`,
 `get_messages`, `get_session_stats`, `get_available_thinking_levels`,

@@ -264,7 +264,7 @@ def history_fixture(directory, session_id, *, turns=1, payload="résumé / file\
         return {"type": "text", "text": value}
 
     header = {"format": "swift-agent-harness/session", "version": 1, "id": session_id,
-              "workingDirectory": os.path.realpath(ROOT), "createdAt": 0}
+              "workingDirectory": os.path.realpath(ROOT).removeprefix("/private") if sys.platform == "darwin" else os.path.realpath(ROOT), "createdAt": 0}
     messages, expected = [], []
     for i in range(turns):
         prompt = f"read fixture {i}"
@@ -318,12 +318,19 @@ def check_saved_history_response(binary, directory, timeout):
     expected = history_fixture(directory, "history-wire", turns=2, payload=payload)
     server = Server(binary, directory, timeout, args=["--session-id", "history-wire"])
     try:
-        reply = {"type": "response", "command": "get_messages", "success": True, "data": {"messages": expected}}
         key = server.send({"type": "get_messages"})
         server.send_raw('{"type":"get_messages"}')
         replies = server.wait_responses([key, None])
-        require(replies[key] == dict(reply, id=key), "history response changed on the wire")
-        require(replies[None] == reply, "id-less history response changed on the wire")
+        # A host also gets each message's time, and an assistant's provider, model and usage.
+        def shown(reply):
+            messages = reply["data"]["messages"]
+            times = [message["timestamp"] for message in messages]
+            require(times == sorted(set(times)), "history times are not unique and ordered")
+            kept = ("role", "content", "stopReason", "toolCallId", "toolName", "isError")
+            return dict(reply, data={"messages": [{k: m[k] for k in kept if k in m} for m in messages]})
+        reply = {"type": "response", "command": "get_messages", "success": True, "data": {"messages": expected}}
+        require(shown(replies[key]) == dict(reply, id=key), "history response changed on the wire")
+        require(shown(replies[None]) == reply, "id-less history response changed on the wire")
         roles = {"userMessages": 2, "assistantMessages": 4, "toolResults": 2, "totalMessages": 8}
         for _ in range(2):
             stats = server.call({"type": "get_session_stats"})
