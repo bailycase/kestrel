@@ -74,6 +74,16 @@ final class Transcript: @unchecked Sendable {
 
     var counts: Counts { lock.withLock { tally } }
 
+    /// Writes the whole transcript to `url`, for a fork of the whole session. Never over a file that is there.
+    func copy(to url: URL) {
+        let messages = lock.withLock { lines }
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else { return }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        for line in messages { try? handle.write(contentsOf: line + Data([10])) }
+        try? handle.close()
+    }
+
     /// A `get_messages` response holding the whole transcript.
     func response(id: String?) -> Data {
         let messages = lock.withLock { lines }

@@ -146,7 +146,11 @@ struct Server {
                           CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID() else { throw SessionStore.Failure.invalidForkPoint }
                     point = n
                 } else { point = try SessionStore.read(at: file).recordCount }
+                let whole = raw["throughRecord"] == nil
                 let branch = try SessionStore.fork(from: file, through: point, to: file.deletingLastPathComponent(), id: target)
+                // A fork of the whole session shows the same thread. One cut at a record gets its transcript from the
+                // messages it kept, the first time it is opened.
+                if whole { transcript.copy(to: branch.url.deletingPathExtension().appendingPathExtension(Transcript.fileExtension)) }
                 respond(id: id, command: "fork_session", data: ["sessionId": target, "recordCount": branch.initial.recordCount])
             } catch {
                 respond(id: id, command: "fork_session", success: false, error: error.localizedDescription)

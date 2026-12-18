@@ -107,7 +107,8 @@ commands and piped prompts still use the existing CLI.
 | `Sources/AgentCore/MCPClient.swift` | A stdio JSON-RPC client for Model Context Protocol servers |
 | `Sources/AgentTools` | `read`, `write`, `edit`, `search` (with match counts), `shell`, plus opt-in `subagent`, `skill` and MCP tools |
 | `Sources/harness` | The `kestrel` CLI and opt-in terminal chat |
-| `Sources/harness-rpc` | The same engine exposed over stdio |
+| `Sources/KestrelRPC` | The RPC server as a library: commands, events, host tools, the host transcript |
+| `Sources/harness-rpc` | That server as an executable |
 
 The loop never throws. Its last event is always `.finished(RunResult)` with the
 messages produced so far and an optional typed failure, so a caller can append
@@ -346,6 +347,27 @@ RPC writes `<session-id>.harness-session` under `--session-dir`. Start it again
 with the same directory, session ID, and working directory to reopen it.
 Without `--session-dir`, RPC keeps the conversation in memory.
 
+Beside it, RPC keeps `<session-id>.harness-transcript`: the thread as a host
+shows it, one JSON message per line, appended as each message ends. The session
+file is the model's context, which a compaction rewrites; the transcript keeps
+every message, including the ones a compaction summarized, a stopped reply's
+partial text, and a `compactionSummary` row where each compaction happened.
+`get_messages` answers from it. Every message has a `timestamp` in milliseconds
+that is unique and increasing within the session, so a host can use it as the
+message's identity across restarts. Assistant messages also carry `api`,
+`provider`, `model` and `usage`. A session saved before transcripts existed gets
+one from its messages the first time it is opened.
+
+### Embedding
+
+The `KestrelRPC` library product is the same server:
+`await KestrelServer.main(arguments:)` serves one thread on stdin and stdout and
+exits when stdin closes. Codemode starts its worker by running the current
+executable again with one argument, so an embedding executable must hand that
+launch to the server too: check `KestrelServer.isWorkerLaunch(arguments)` before
+starting anything else. `--provider-label NAME` makes models, messages and
+`set_model` use the host's own name for the provider.
+
 `SessionStore.fork` copies through a chosen record into a new session ID,
 preserving the transcript and checkpoints up to that point without changing
 the source.
@@ -359,7 +381,6 @@ completion policy: read through `[DONE]` or end of body so later usage isn't
 lost. A connection loss after a recognized finish keeps the completed turn
 without counting interim usage as final.
 
-Shepherd doesn't launch this binary yet.
 
 ## Core checks
 
