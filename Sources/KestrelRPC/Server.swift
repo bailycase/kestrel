@@ -732,6 +732,7 @@ struct Launch {
     var noTools = false
     var skillsDirectory: URL?
     var mcpCommands: [String] = []
+    var mcpTimeout: Double = 30
     var cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 
     static func parse(_ arguments: [String]) -> Launch {
@@ -811,6 +812,8 @@ struct Launch {
             case "--mcp":
                 // One command line per flag, split on spaces.
                 if let raw = next("--mcp") { launch.mcpCommands.append(raw) }
+            case "--mcp-timeout":
+                if let raw = next("--mcp-timeout"), let value = Double(raw), value > 0 { launch.mcpTimeout = value }
             case "--cwd":
                 if let raw = next("--cwd") { launch.cwd = URL(fileURLWithPath: raw) }
             default:
@@ -943,10 +946,12 @@ public enum KestrelServer {
         var mcpClients: [MCPClient] = []
         #if os(macOS) || os(Linux)
         for command in launch.mcpCommands {
-            let parts = command.split(separator: " ").map(String.init)
+            // A JSON array is the command's words as they are, for a path with spaces; else split on spaces.
+            let words = command.hasPrefix("[") ? (try? JSONDecoder().decode([String].self, from: Data(command.utf8))) : nil
+            let parts = words ?? command.split(separator: " ").map(String.init)
             guard !parts.isEmpty else { continue }
             do {
-                let client = try MCPClient(command: parts, cwd: launch.cwd)
+                let client = try MCPClient(command: parts, cwd: launch.cwd, timeout: launch.mcpTimeout)
                 let info = try await client.initialize()
                 let remoteTools = try await client.listTools()
                 mcpClients.append(client)
