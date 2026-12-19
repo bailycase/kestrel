@@ -1013,39 +1013,59 @@ public enum KestrelServer {
                                       systemPrompt: DefaultTools.codingSystemPrompt, tools: tools))
         }
         var mcpClients: [MCPClient] = []
+        var mcpRemotes: [MCPHTTPClient] = []
         #if os(macOS) || os(Linux)
         for command in launch.mcpCommands {
-            // A JSON array is the command's words as they are, for a path with spaces; else split on spaces.
-            let words = command.hasPrefix("[") ? (try? JSONDecoder().decode([String].self, from: Data(command.utf8))) : nil
-            let parts = words ?? command.split(separator: " ").map(String.init)
-            guard !parts.isEmpty else { continue }
+            // Three ways to name a server. Words split on spaces; a JSON array is the command's words as they are, for
+            // a path with spaces; a JSON object is a named server, `{"name","command":[…]}` or `{"name","url","headers"}`,
+            // whose tools are called `mcp__<name>__<tool>` so two servers can offer the same one.
+            let spec = command.hasPrefix("{") ? (try? JSONSerialization.jsonObject(with: Data(command.utf8))) as? [String: Any] : nil
+            let words = command.hasPrefix("[") ? (try? JSONDecoder().decode([String].self, from: Data(command.utf8))) : spec?["command"] as? [String]
+            let parts = words ?? (spec == nil ? command.split(separator: " ").map(String.init) : [])
+            let prefix = (spec?["name"] as? String).map { "mcp__\($0)__" }
+            let label = spec == nil ? command : spec?["name"] as? String ?? "server"
             do {
-                let client = try MCPClient(command: parts, cwd: launch.cwd, timeout: launch.mcpTimeout)
-                let info = try await client.initialize()
-                let remoteTools = try await client.listTools()
-                mcpClients.append(client)
+                let caller: any MCPToolCalling
+                let info: MCPServerInfo
+                let remoteTools: [MCPTool]
+                if let address = spec?["url"] as? String, let url = URL(string: address), ["http", "https"].contains(url.scheme ?? "") {
+                    let client = MCPHTTPClient(url: url, headers: spec?["headers"] as? [String: String] ?? [:], timeout: launch.mcpTimeout)
+                    info = try await client.initialize()
+                    remoteTools = try await client.listTools()
+                    mcpRemotes.append(client)
+                    caller = client
+                } else {
+                    guard !parts.isEmpty else { continue }
+                    let client = try MCPClient(command: parts, cwd: launch.cwd, timeout: launch.mcpTimeout,
+                                               environment: spec?["env"] as? [String: String] ?? [:])
+                    info = try await client.initialize()
+                    remoteTools = try await client.listTools()
+                    mcpClients.append(client)
+                    caller = client
+                }
                 var skipped: [String] = []
                 for remote in remoteTools {
+                    let name = (prefix ?? "") + remote.name
                     // A server exposing the same name as a local tool would never be
                     // reached; say so instead of shipping a dead tool.
-                    if tools.contains(where: { $0.name == remote.name }) {
-                        skipped.append(remote.name)
+                    if tools.contains(where: { $0.name == name }) {
+                        skipped.append(name)
                         continue
                     }
-                    tools.append(MCPToolAdapter(client: client, tool: remote))
+                    tools.append(MCPToolAdapter(client: caller, tool: remote, name: name))
                 }
                 var report = "harness-rpc: mcp \(info.name) \(info.version): \(remoteTools.count - skipped.count) tool(s)"
                 if !skipped.isEmpty { report += ", skipped duplicates: \(skipped.joined(separator: ", "))" }
                 FileHandle.standardError.write(Data((report + "\n").utf8))
             } catch {
-                FileHandle.standardError.write(Data(
-                    "harness-rpc: mcp \(command) failed: \(error)\n".utf8
-                ))
+                // Never the command itself: a server's headers may hold a token.
+                FileHandle.standardError.write(Data("harness-rpc: mcp \(label.prefix(200)) failed: \(error)\n".utf8))
             }
         }
         #endif
         defer {
             for client in mcpClients { client.close() }
+            for client in mcpRemotes { client.close() }
         }
         let contextWindow = ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000
         let compactAfter = launch.compactAfter ?? (contextWindow * 3 / 4)

@@ -13,13 +13,13 @@ public struct MCPToolAdapter: Tool {
     /// An MCP tool can change anything the server can, so it is mutating.
     public var isMutating: Bool { true }
 
-    private let client: MCPClient
+    private let client: any MCPToolCalling
     private let remoteName: String
 
-    public init(client: MCPClient, tool: MCPTool) {
+    public init(client: any MCPToolCalling, tool: MCPTool, name: String? = nil) {
         self.client = client
         self.remoteName = tool.name
-        self.name = tool.name
+        self.name = name ?? tool.name
         self.description = tool.description.isEmpty
             ? "An MCP tool named \(tool.name)."
             : tool.description

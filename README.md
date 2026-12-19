@@ -135,7 +135,7 @@ MCP servers are tools too: `--mcp "<command>"` (repeatable) spawns a server,
 initializes it, and exposes each of its tools under its own name, with the
 server's schema. A tool whose name already exists locally is skipped and named
 on stderr, so a server cannot quietly shadow a built-in. `close` takes the child process group down on a clean exit; a
-killed host can leave a server running. A command given as a JSON array (`--mcp '["/path with spaces/server","--flag"]'`) is used word for word, and `--mcp-timeout <seconds>` (default 30) is how long one call may take, for a server whose tools wait on a person.
+killed host can leave a server running. A JSON object names a server, so its tools are called `mcp__<name>__<tool>`: `{"name","command":[…],"env":{…}}` starts one, and `{"name","url","headers":{…}}` reaches one over HTTP (the Streamable HTTP transport), sending those headers on every request. A command given as a JSON array (`--mcp '["/path with spaces/server","--flag"]'`) is used word for word, and `--mcp-timeout <seconds>` (default 30) is how long one call may take, for a server whose tools wait on a person.
 
 `skill` loads a procedure from `<directory>/<name>/SKILL.md` on demand: the
 prompt carries only each skill's name and description, and the tool returns the

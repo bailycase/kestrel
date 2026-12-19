@@ -87,14 +87,15 @@ public final class MCPClient: @unchecked Sendable {
 
     /// Spawns the server immediately, so a command that cannot start fails here
     /// with a clear error instead of at the first request.
-    public init(command: [String], cwd: URL? = nil, timeout: TimeInterval = 30) throws {
+    /// `environment` is added to this process's own for the server.
+    public init(command: [String], cwd: URL? = nil, timeout: TimeInterval = 30, environment: [String: String] = [:]) throws {
         // posix_spawn does not search PATH, so a bare name like "python3" has to
         // be resolved here or every such server fails with ENOENT.
         var command = command
         if let first = command.first, !first.contains("/") {
             command[0] = Self.resolveExecutable(first)
         }
-        let spawned = try spawnMCPServer(command: command, cwd: cwd)
+        let spawned = try spawnMCPServer(command: command, cwd: cwd, environment: environment)
         self.processIdentifier = spawned.pid
         self.stdinDescriptor = spawned.stdin
         self.requestTimeout = timeout
@@ -476,7 +477,7 @@ private final class PipeReader: @unchecked Sendable {
 
 /// Starts the server with pipes on stdin and stdout, and a process group of its
 /// own so `close` can stop everything it started.
-private func spawnMCPServer(command: [String], cwd: URL?) throws -> (pid: pid_t, stdin: Int32, stdout: Int32) {
+private func spawnMCPServer(command: [String], cwd: URL?, environment: [String: String] = [:]) throws -> (pid: pid_t, stdin: Int32, stdout: Int32) {
     guard let executable = command.first, !executable.isEmpty else {
         throw MCPError.launchFailed("no executable given")
     }
@@ -518,7 +519,7 @@ private func spawnMCPServer(command: [String], cwd: URL?) throws -> (pid: pid_t,
     posix_spawnattr_setpgroup(&attributes, 0)
 
     let argv = CStringArray(command)
-    let envp = CStringArray(ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" })
+    let envp = CStringArray(ProcessInfo.processInfo.environment.merging(environment) { $1 }.map { "\($0.key)=\($0.value)" })
 
     var pid: pid_t = 0
     let spawned = posix_spawn(&pid, executable, &fileActions, &attributes, argv.pointers, envp.pointers)

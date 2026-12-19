@@ -1092,6 +1092,86 @@ def check_host_gate_instructions_and_commands(binary, directory, timeout):
             stub.shutdown()
 
 
+def check_remote_mcp_server(binary, directory, timeout):
+    """A named MCP server over HTTP: its tools carry its name, its headers and session id go on every request, and
+    an answer that arrives as an event stream reaches the model, pictures included."""
+    seen, requests = queue.Queue(), []
+
+    class Stub(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, body, content_type, extra=()):
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in extra:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self):
+            self.reply(b"", "text/plain")
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/mcp":
+                requests.append((body.get("method"), self.headers.get("Authorization"), self.headers.get("Mcp-Session-Id")))
+                method = body.get("method")
+                if "id" not in body:
+                    self.send_response(202); self.send_header("Content-Length", "0"); self.end_headers()
+                    return
+                if method == "initialize":
+                    result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "notes", "version": "2"}}
+                    return self.reply(json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode(),
+                                      "application/json", [("Mcp-Session-Id", "session-7")])
+                if method == "tools/list":
+                    result = {"tools": [{"name": "lookup", "description": "Look a note up.",
+                                         "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}}}}]}
+                    return self.reply(json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode(), "application/json")
+                result = {"content": [{"type": "text", "text": "note for " + body["params"]["arguments"]["key"]},
+                                      {"type": "image", "data": "aGk=", "mimeType": "image/png"}]}
+                event = ("event: message\r\ndata: " + json.dumps({"jsonrpc": "2.0", "method": "notifications/progress"}) + "\r\n\r\n"
+                         "event: message\r\ndata: " + json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}) + "\r\n\r\n")
+                return self.reply(event.encode(), "text/event-stream")
+            messages = body["messages"]
+            seen.put((messages, [t["function"]["name"] for t in body.get("tools", [])]))
+            if any(m["role"] == "tool" for m in messages):
+                delta, finish = {"content": "done"}, "stop"
+            else:
+                delta = {"tool_calls": [{"index": 0, "id": "remote", "function": {
+                    "name": "mcp__notes__lookup", "arguments": json.dumps({"key": "alpha"})}}]}
+                finish = "tool_calls"
+            self.reply(f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}]})}\n\ndata: [DONE]\n\n".encode(), "text/event-stream")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as stub:
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{stub.server_port}"
+        spec = json.dumps({"name": "notes", "url": base + "/mcp", "headers": {"Authorization": "Bearer fixture-token"}})
+        server = Server(binary, directory, timeout, args=["--session-id", "remote-mcp", "--api-key", "fixture",
+                        "--mcp", spec, "--base-url", base])
+        try:
+            require(server.call({"type": "prompt", "message": "look it up"})["success"], "prompt refused")
+            _, offered = seen.get(timeout=timeout)
+            require("mcp__notes__lookup" in offered, f"the remote tool was not offered: {offered!r}")
+            messages, _ = seen.get(timeout=timeout)
+            result = [m for m in messages if m["role"] == "tool"][-1]
+            require(result["content"] == "note for alpha", f"the remote tool answered {result['content']!r}")
+            pictures = [m for m in messages if m["role"] == "user" and isinstance(m["content"], list)]
+            require(pictures and pictures[-1]["content"][-1]["image_url"]["url"] == "data:image/png;base64,aGk=",
+                    "the tool's picture did not reach the model")
+            require(server.wait_settled(timeout, aborted=False), "the run did not settle")
+            require(all(auth == "Bearer fixture-token" for _, auth, _ in requests), "a request went without the server's headers")
+            require(requests[0][2] is None and all(session == "session-7" for _, _, session in requests[1:]),
+                    f"the session id was not carried: {requests!r}")
+            saved = server.call({"type": "get_messages"})["data"]["messages"]
+            shown = [m for m in saved if m["role"] == "toolResult"][-1]["content"]
+            require([block["type"] for block in shown] == ["text", "image"], f"the host was shown {shown!r}")
+        finally:
+            server.close()
+            stub.shutdown()
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", default=DEFAULT_BINARY, help=f"harness-rpc executable (default {DEFAULT_BINARY})")
@@ -1126,6 +1206,7 @@ def main(argv=None):
                  ("forward host progress and replies; expire unanswered callbacks", check_host_tool_callbacks),
                  ("native session restart after an interrupted tool batch", check_session_recovery),
                  ("apply host instructions, slash commands and the tool gate", check_host_gate_instructions_and_commands),
+                 ("call a named MCP server over HTTP and carry its pictures", check_remote_mcp_server),
                  ("abort a silent model and send a new prompt", check_abort_stalled_provider),
                  ("do not replay or execute a partial model response", check_interrupted_stream),
                  ("do not dispatch tools from an unrecognized finish reason",
