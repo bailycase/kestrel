@@ -42,7 +42,7 @@ public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
             "clientInfo": .object(["name": .string(MCPClient.clientName), "version": .string(MCPClient.clientVersion)]),
         ]))
         if let version = result["protocolVersion"]?.stringValue { lock.withLock { negotiated = version } }
-        _ = try? await post(.object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")]), expecting: nil)
+        _ = try await post(.object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")]), expecting: nil)
         guard let name = result["serverInfo"]?["name"]?.stringValue else {
             throw MCPError.malformedMessage("initialize result has no serverInfo name")
         }
@@ -107,7 +107,7 @@ public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
         }
         if let error = response["error"] {
             let code: Int
-            if case .number(let number)? = error["code"] { code = Int(number) } else { code = 0 }
+            if case .number(let number)? = error["code"] { code = Int(exactly: number) ?? 0 } else { code = 0 }
             throw MCPError.serverError(code: code, message: error["message"]?.stringValue ?? "unknown error")
         }
         guard let result = response["result"] else { throw MCPError.malformedMessage("\(method) response has no result") }
@@ -134,19 +134,21 @@ public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
             throw MCPError.connectionClosed("\(url.host ?? url.absoluteString): \(error.localizedDescription)")
         }
         guard let http = reply as? HTTPURLResponse else { throw MCPError.malformedMessage("not an HTTP response") }
-        if let id = http.value(forHTTPHeaderField: "Mcp-Session-Id") { lock.withLock { sessionID = id } }
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 401 || http.statusCode == 403 {
                 throw MCPError.serverError(code: http.statusCode, message: "\(url.host ?? "the server") refused the request: sign in to it again")
             }
             throw MCPError.serverError(code: http.statusCode, message: "HTTP \(http.statusCode) from \(url.host ?? "the server")")
         }
+        if message["method"]?.stringValue == "initialize", let id = http.value(forHTTPHeaderField: "Mcp-Session-Id") {
+            lock.withLock { sessionID = id }
+        }
         guard let expecting else { return nil }
         let decoder = JSONDecoder()
         func matches(_ value: JSONValue) -> Bool {
             switch value["id"] {
             case .string(let id)?: return id == expecting
-            case .number(let id)?: return String(Int(id)) == expecting
+            case .number(let id)?: return Int(exactly: id).map(String.init) == expecting
             default: return false
             }
         }
@@ -165,6 +167,7 @@ public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
         guard let value = try? decoder.decode(JSONValue.self, from: data) else { throw MCPError.malformedMessage("the response is not JSON") }
         // A batch answers as an array.
         if case .array(let values) = value { return values.first(where: matches) }
+        guard matches(value) else { throw MCPError.malformedMessage("mismatched response id") }
         return value
     }
 }

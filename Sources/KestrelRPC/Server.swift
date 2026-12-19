@@ -1023,7 +1023,7 @@ public enum KestrelServer {
             let words = command.hasPrefix("[") ? (try? JSONDecoder().decode([String].self, from: Data(command.utf8))) : spec?["command"] as? [String]
             let parts = words ?? (spec == nil ? command.split(separator: " ").map(String.init) : [])
             let prefix = (spec?["name"] as? String).map { "mcp__\($0)__" }
-            let label = spec == nil ? command : spec?["name"] as? String ?? "server"
+            let label = spec?["name"] as? String ?? "server"
             do {
                 let caller: any MCPToolCalling
                 let info: MCPServerInfo
@@ -1059,7 +1059,7 @@ public enum KestrelServer {
                 FileHandle.standardError.write(Data((report + "\n").utf8))
             } catch {
                 // Never the command itself: a server's headers may hold a token.
-                FileHandle.standardError.write(Data("harness-rpc: mcp \(label.prefix(200)) failed: \(error)\n".utf8))
+                FileHandle.standardError.write(Data("harness-rpc: mcp \(label.prefix(200)) failed to initialize\n".utf8))
             }
         }
         #endif

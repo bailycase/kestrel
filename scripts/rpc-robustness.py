@@ -197,11 +197,14 @@ def case_two_prompts_abort(server):
             "the second prompt was acknowledged while a run was live")
     require("in flight" in str(second.get("error", "")).lower(),
             f"the second prompt failed without saying why: {second.get('error')!r}")
-    state = server.get_state()
-    require(state.get("messageCount") == 1,
-            f"the refused prompt must not reach history: messageCount={state.get('messageCount')!r}")
+    require(server.wait_settled(server.timeout), "aborted prompt did not settle")
+    history = server.call({"type": "get_messages"})["data"]["messages"]
+    asked = [m for m in history if m.get("role") == "user"]
+    require(len(asked) == 1 and asked[0]["content"][0]["text"] == "robustness prompt 1",
+            "only the accepted prompt should reach history")
+    require(server.get_state()["messageCount"] == len(history), "state and settled transcript disagree")
     return (f"first started, second refused: {second.get('error')!r}, "
-            f"history=1, abort={abort.get('success')}")
+            f"history={len(history)}, abort={abort.get('success')}")
 
 def case_queries_during_prompt(server):
     ids = [server.send({"type": "prompt",
