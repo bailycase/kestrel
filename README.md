@@ -305,6 +305,12 @@ A host owns its UI, permissions, and tool implementations. For example, an inter
 
 By default host tools cannot be called from scripts. To expose one, register it with `"codemode":true` and a JavaScript identifier as its name. The script can then call `await tools.lookup({key:42})`. This uses the same host request, never a native JavaScript callback. Only opt in tools safe to automate. Shell and built-in names are reserved.
 
+A host can also shape a run without owning the loop:
+
+- `set_instructions` with `text` adds the host's instructions to the system prompt of the runs that start after it.
+- `--prompts <dir>` (repeatable) makes each `*.md` file a slash command: `/name args` is replaced by the file's body, with `$1`…`$9`, `$@` and `$ARGUMENTS` filled in. `--skills <dir>` is repeatable too, and `/skill:<name>` loads a skill. `get_commands` lists both.
+- `set_tool_gate` with `enabled` (and optionally `tools`, a list of names) makes the engine ask before a tool call runs. It writes `{"type":"tool_gate_request","id","toolCallId","toolName","arguments"}` and waits for `{"type":"tool_gate_response","id","action":"allow"|"deny","reason","arguments"}`. `allow` may carry replacement arguments; `deny` gives the model the reason as the call's result. No answer within the host tool timeout denies the call.
+
 A host can serve its own tools. `register_tools` takes definitions of
 `{"name", "description", "parameters"}`. When the model calls one, the engine
 writes `{"type":"tool_request","id","toolName","arguments"}` and waits for the

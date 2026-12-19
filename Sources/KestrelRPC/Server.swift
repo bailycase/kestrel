@@ -47,11 +47,15 @@ struct Server {
     let transcript: Transcript
     let out: Output
     let bridge: HostToolBridge
+    let gate: HostGate
+    /// The system prompt without what the host adds (`set_instructions`).
+    let basePrompt: String
     let providerID: String
     /// The provider as the host names it (`--provider-label`): what models and messages say, and what `set_model` takes.
     let providerLabel: String
     let useAnthropicHelper: Bool
     let allowHostTools: Bool
+    let commands: Commands
     let sessionID: String
     let sessionFile: URL?
     let contextWindow: Int
@@ -62,6 +66,7 @@ struct Server {
     func run() {
         defer {
             bridge.failAll("the host disconnected")
+            gate.failAll("the host disconnected")
             // One-shot clients may close stdin immediately after a catalog query.
             _ = catalogRequests.wait(timeout: .now() + 30)
         }
@@ -163,23 +168,42 @@ struct Server {
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
-                "hostTools": allowHostTools, "promptImages": true, "systemPromptFile": true,
+                "hostTools": allowHostTools, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
         case "steer":
-            let text = raw["message"] as? String ?? ""
+            let text = commands.expand(raw["message"] as? String ?? "")
             let accepted = thread.steer(text)
             respond(id: id, command: "steer", success: accepted, error: accepted ? nil : "no run in flight")
             return
         case "follow_up":
-            let text = raw["message"] as? String ?? ""
+            let text = commands.expand(raw["message"] as? String ?? "")
             let accepted = thread.enqueue(text)
             respond(id: id, command: "follow_up", success: accepted, error: accepted ? nil : "no run in flight")
             return
         case "clear_queue":
             thread.clearQueue()
             respond(id: id, command: "clear_queue")
+            return
+        case "set_tool_gate":
+            // On for the named tools, or for every tool when none are named; off asks nothing.
+            let on = (raw["enabled"] as? NSNumber)?.boolValue ?? true
+            thread.setToolGate(on ? gate.gate(tools: raw["tools"] as? [String]) : nil)
+            respond(id: id, command: "set_tool_gate")
+            return
+        case "tool_gate_response":
+            let arguments = raw["arguments"].flatMap { value -> JSONValue? in
+                guard JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
+                return try? JSONDecoder().decode(JSONValue.self, from: data)
+            }
+            gate.respond(id: id ?? "", action: raw["action"] as? String ?? "deny", reason: raw["reason"] as? String, arguments: arguments)
+            return
+        case "set_instructions":
+            // What the host adds to the system prompt, for the runs that start after this.
+            let text = (raw["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            thread.setSystemPrompt(text.isEmpty ? basePrompt : basePrompt + "\n\n" + text)
+            respond(id: id, command: "set_instructions")
             return
         case "tool_response":
             // Reuse the validated object; host results can be large.
@@ -199,7 +223,8 @@ struct Server {
         }
 
         switch command {
-        case .prompt(let message, let behavior, let images):
+        case .prompt(let typed, let behavior, let images):
+            let message = commands.expand(typed)
             let attachments = (images ?? []).map {
                 ImageAttachment(data: $0.data, mimeType: $0.mimeType)
             }
@@ -234,6 +259,7 @@ struct Server {
             // A host tool may still be waiting for its answer; release it so the
             // run can settle instead of sitting until the timeout.
             bridge.failAll("the run was aborted")
+            gate.failAll("the run was aborted")
             respond(id: id, command: "abort")
         case .getState:
             respond(id: id, command: "get_state", data: stateData())
@@ -323,7 +349,7 @@ struct Server {
             thread.setAutoCompaction(enabled)
             respond(id: id, command: "set_auto_compaction")
         case .getCommands:
-            respond(id: id, command: "get_commands", data: ["commands": [Any]()])
+            respond(id: id, command: "get_commands", data: ["commands": commands.listing])
         case .registerTools(let tools):
             guard allowHostTools else {
                 respond(id: id, command: "register_tools", success: false, error: "Tools disabled for this launch")
@@ -730,7 +756,8 @@ struct Launch {
     var subagents = false
     var noBuiltins = false
     var noTools = false
-    var skillsDirectory: URL?
+    var skillsDirectories: [URL] = []
+    var promptDirectories: [URL] = []
     var mcpCommands: [String] = []
     var mcpTimeout: Double = 30
     var cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -808,7 +835,9 @@ struct Launch {
                 FileHandle.standardError.write(Data("harness-rpc: --no-codemode has been removed; Codemode is always available on macOS\n".utf8))
                 exit(2)
             case "--skills":
-                if let raw = next("--skills") { launch.skillsDirectory = URL(fileURLWithPath: raw) }
+                if let raw = next("--skills") { launch.skillsDirectories.append(URL(fileURLWithPath: raw)) }
+            case "--prompts":
+                if let raw = next("--prompts") { launch.promptDirectories.append(URL(fileURLWithPath: raw)) }
             case "--mcp":
                 // One command line per flag, split on spaces.
                 if let raw = next("--mcp") { launch.mcpCommands.append(raw) }
@@ -822,7 +851,7 @@ struct Launch {
             index += 1
         }
         if noSession { launch.sessionDirectory = nil }
-        if noSkills || launch.noTools { launch.skillsDirectory = nil }
+        if noSkills || launch.noTools { launch.skillsDirectories = [] }
         if launch.noBuiltins { launch.subagents = false; launch.mcpCommands = [] }
         if let speed = launch.speed, !launch.useChatGPT || !["standard", "fast"].contains(speed) {
             optionError("--speed requires --provider openai and standard or fast")
@@ -932,7 +961,7 @@ public enum KestrelServer {
         #endif
         let workspace = Workspace(root: launch.cwd)
         let stop = StopFlag()
-        let skills = launch.skillsDirectory.map { SkillCatalog.discover(in: [$0]) } ?? []
+        let skills = SkillCatalog.discover(in: launch.skillsDirectories)
         let toolOutputs = ToolOutputStore.standard
         var tools: [any Tool] = launch.noBuiltins ? [] : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
         if !skills.isEmpty {
@@ -980,6 +1009,9 @@ public enum KestrelServer {
         }
         let contextWindow = ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000
         let compactAfter = launch.compactAfter ?? (contextWindow * 3 / 4)
+        let basePrompt = [launch.systemPrompt ?? (launch.noBuiltins ? "" : DefaultTools.codingSystemPrompt), launch.appendedPrompt ?? "", SkillCatalog.promptSection(skills)]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
         let thread = AgentThread(
             sessionID: launch.sessionID,
             session: session,
@@ -987,9 +1019,7 @@ public enum KestrelServer {
             thinkingLevel: launch.thinking,
             provider: provider,
             tools: tools,
-            systemPrompt: [launch.systemPrompt ?? (launch.noBuiltins ? "" : DefaultTools.codingSystemPrompt), launch.appendedPrompt ?? "", SkillCatalog.promptSection(skills)]
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n\n"),
+            systemPrompt: basePrompt,
             maxTurns: launch.maxTurns ?? 25,
             compaction: CompactionPolicy(thresholdTokens: compactAfter, keepRecentMessages: 4),
             outputStore: toolOutputs,
@@ -998,15 +1028,19 @@ public enum KestrelServer {
 
         let out = Output()
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
+        let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
         Server(
             thread: thread,
             transcript: Transcript(session: session, provider: launch.providerLabel ?? launch.providerID ?? "deepseek", model: launch.model),
             out: out,
             bridge: bridge,
+            gate: gate,
+            basePrompt: basePrompt,
             providerID: launch.providerID ?? "deepseek",
             providerLabel: launch.providerLabel ?? launch.providerID ?? "deepseek",
             useAnthropicHelper: launch.useAnthropicHelper,
             allowHostTools: !launch.noTools,
+            commands: Commands(skills: skills, templates: Commands.templates(in: launch.promptDirectories)),
             sessionID: launch.sessionID,
             sessionFile: sessionFile,
             contextWindow: ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000,

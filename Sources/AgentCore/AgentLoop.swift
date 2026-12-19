@@ -21,6 +21,8 @@ public struct AgentConfig: Sendable {
     public var outputStore: ToolOutputStore?
     /// Tool results larger than this are spilled and replaced with a preview.
     public var outputLimitBytes: Int
+    /// Asked before each tool call runs; nil runs every call.
+    public var toolGate: ToolGate?
     package var streamsToolOutput = true
     package var recordTurnTimings = false
     // Called for each actual summary request, even if its result is discarded.
@@ -669,7 +671,7 @@ public enum AgentLoop {
                         emit(.toolStarted(call))
                         traceTool?(index, call.name)
                         let started = traceTools ? clock.now : nil
-                        result = await perform(call, arguments: arguments, tools: tools,
+                        result = await perform(call, arguments: arguments, tools: tools, gate: config.toolGate,
                                                parallelLanes: parallelLanes, streamsToolOutput: streamsToolOutput,
                                                emit: emit)
                         duration = started.map { clock.now - $0 }
@@ -792,6 +794,7 @@ public enum AgentLoop {
         _ call: ToolCall,
         arguments: JSONValue?,
         tools: [any Tool],
+        gate: ToolGate? = nil,
         parallelLanes: Int,
         streamsToolOutput: Bool,
         emit: @escaping @Sendable (AgentEvent) -> Void
@@ -807,7 +810,13 @@ public enum AgentLoop {
         } : .silent
         context.parallelLanes = parallelLanes
         do {
-            let arguments = try arguments ?? call.parsedArguments()
+            var arguments = try arguments ?? call.parsedArguments()
+            if let gate {
+                switch await gate.decide(call, arguments) {
+                case .allow(let replaced): if let replaced { arguments = replaced }
+                case .deny(let reason): return (.error(reason), .error)
+                }
+            }
             let output = try await tool.call(arguments: arguments, context: context)
             return (output, output.isError ? .error : .ok)
         } catch {

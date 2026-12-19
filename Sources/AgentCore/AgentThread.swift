@@ -116,7 +116,8 @@ public final class AgentThread: @unchecked Sendable {
     // The cached stream sees only unchanged envelopes and append-only history.
     private var appendOnlyProvider: (any ChatProvider)?
     private var tools: [any Tool]
-    private let systemPrompt: String
+    private var systemPrompt: String
+    private var toolGate: ToolGate?
     private let maxTurns: Int
     private let compaction: CompactionPolicy?
     private let outputStore: ToolOutputStore?
@@ -161,6 +162,21 @@ public final class AgentThread: @unchecked Sendable {
         }
         tools.append(contentsOf: extra)
         appendOnlyProvider = nil
+        lock.unlock()
+    }
+
+    /// The system prompt of the runs that start after this.
+    public func setSystemPrompt(_ prompt: String) {
+        lock.lock()
+        systemPrompt = prompt
+        appendOnlyProvider = nil
+        lock.unlock()
+    }
+
+    /// What is asked before each tool call of the runs that start after this; nil asks nothing.
+    public func setToolGate(_ gate: ToolGate?) {
+        lock.lock()
+        toolGate = gate
         lock.unlock()
     }
 
@@ -349,11 +365,12 @@ public final class AgentThread: @unchecked Sendable {
                     let (base, config, tools, scoped) = lock.withLock {
                         appendOnlyProvider = (provider as? any RunScopedChatProvider)?
                             .forAppendOnlyRun(reusing: appendOnlyProvider)
-                        let config = AgentConfig(
+                        var config = AgentConfig(
                             model: modelID, systemPrompt: systemPrompt, maxTurns: maxTurns,
                             thinkingLevel: thinking, compaction: autoCompaction ? compaction : nil,
                             outputStore: outputStore
                         )
+                        config.toolGate = toolGate
                         return (history, config, self.tools, appendOnlyProvider)
                     }
                     let run = AgentLoop.start(

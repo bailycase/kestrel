@@ -62,6 +62,21 @@ public struct ToolContext: Sendable {
 
 /// A capability the model can call. Implementations validate their own
 /// arguments; anything they throw comes back to the model as an error result.
+/// Asked before a tool call runs, with its parsed arguments: the call goes ahead, perhaps with other arguments, or the
+/// model reads why it did not. This is how a host applies its own permission rules.
+public struct ToolGate: Sendable {
+    public enum Decision: Sendable, Equatable {
+        case allow(replacing: JSONValue? = nil)
+        case deny(String)
+    }
+
+    public var decide: @Sendable (ToolCall, JSONValue) async -> Decision
+
+    public init(decide: @escaping @Sendable (ToolCall, JSONValue) async -> Decision) {
+        self.decide = decide
+    }
+}
+
 public protocol Tool: Sendable {
     var name: String { get }
     var description: String { get }

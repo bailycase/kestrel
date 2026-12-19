@@ -1010,6 +1010,88 @@ def check_retry_after(binary, directory, timeout, *, delayed_body=False):
             stub.shutdown()
 
 
+def check_host_gate_instructions_and_commands(binary, directory, timeout):
+    """The host's say over a run: its instructions in the system prompt, a slash command replaced by its template,
+    and a tool call it denies, allows or rewrites before it runs."""
+    seen = queue.Queue()
+    prompts = os.path.join(directory, "gate-prompts")
+    os.makedirs(prompts, exist_ok=True)
+    with open(os.path.join(prompts, "greet.md"), "w", encoding="utf-8") as handle:
+        handle.write("---\ndescription: Greet someone\nargument-hint: <name>\n---\nSay hello to $1.\n")
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+            seen.put(messages)
+            last = messages[-1]
+            if last["role"] == "tool":
+                delta, finish = {"content": "after tool"}, "stop"
+            elif "run it" in str(last.get("content")):
+                delta = {"tool_calls": [{"index": 0, "id": "gated", "function": {
+                    "name": "shell", "arguments": json.dumps({"command": "printf original", "timeout": 5})}}]}
+                finish = "tool_calls"
+            else:
+                delta, finish = {"content": "plain"}, "stop"
+            body = f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}]})}\n\ndata: [DONE]\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def gate_request(server):
+        return wait_event(server, lambda event: event.get("type") == "tool_gate_request")
+
+    def tool_result(messages):
+        return [m["content"] for m in messages if m["role"] == "tool"][-1]
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as stub:
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        server = Server(binary, directory, timeout, args=["--session-id", "host-gate", "--api-key", "fixture",
+                        "--prompts", prompts, "--base-url", f"http://127.0.0.1:{stub.server_port}"])
+        try:
+            listed = server.call({"type": "get_commands"})["data"]["commands"]
+            require([c["name"] for c in listed] == ["greet"] and listed[0]["source"] == "prompt"
+                    and listed[0]["argumentHint"] == "<name>", f"commands were {listed!r}")
+            require(server.call({"type": "set_instructions", "text": "HOST RULE: be brief."})["success"], "instructions refused")
+            require(server.call({"type": "prompt", "message": "/greet Ada"})["success"], "prompt refused")
+            first = seen.get(timeout=timeout)
+            require("HOST RULE: be brief." in first[0]["content"], "the host's instructions were not in the system prompt")
+            require(first[-1]["content"] == "Say hello to Ada.", f"the template was not expanded: {first[-1]['content']!r}")
+            require(server.wait_settled(timeout, aborted=False), "the first run did not settle")
+
+            require(server.call({"type": "set_tool_gate", "enabled": True, "tools": ["shell"]})["success"], "gate refused")
+            require(server.call({"type": "prompt", "message": "run it"})["success"], "prompt refused")
+            seen.get(timeout=timeout)
+            asked = gate_request(server)
+            require(asked["toolName"] == "shell" and asked["toolCallId"] == "gated"
+                    and asked["arguments"]["command"] == "printf original", f"gate asked {asked!r}")
+            server.send_raw(json.dumps({"type": "tool_gate_response", "id": asked["id"], "action": "deny", "reason": "Not in this folder."}))
+            require(tool_result(seen.get(timeout=timeout)) == "Not in this folder.", "a denied call did not read as the host's reason")
+            require(server.wait_settled(timeout, aborted=False), "the denied run did not settle")
+
+            require(server.call({"type": "prompt", "message": "run it"})["success"], "prompt refused")
+            seen.get(timeout=timeout)
+            asked = gate_request(server)
+            server.send_raw(json.dumps({"type": "tool_gate_response", "id": asked["id"], "action": "allow",
+                                        "arguments": {"command": "printf rewritten", "timeout": 5}}))
+            result = tool_result(seen.get(timeout=timeout))
+            require("rewritten" in result and "original" not in result, f"the rewritten call ran as {result!r}")
+            require(server.wait_settled(timeout, aborted=False), "the rewritten run did not settle")
+
+            require(server.call({"type": "set_tool_gate", "enabled": False})["success"], "gate off refused")
+            require(server.call({"type": "prompt", "message": "run it"})["success"], "prompt refused")
+            seen.get(timeout=timeout)
+            require("original" in tool_result(seen.get(timeout=timeout)), "a call ran differently with the gate off")
+            require(server.wait_settled(timeout, aborted=False), "the ungated run did not settle")
+        finally:
+            server.close()
+            stub.shutdown()
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", default=DEFAULT_BINARY, help=f"harness-rpc executable (default {DEFAULT_BINARY})")
@@ -1043,6 +1125,7 @@ def main(argv=None):
                  ("give shell tools EOF without closing RPC input", check_shell_has_private_input),
                  ("forward host progress and replies; expire unanswered callbacks", check_host_tool_callbacks),
                  ("native session restart after an interrupted tool batch", check_session_recovery),
+                 ("apply host instructions, slash commands and the tool gate", check_host_gate_instructions_and_commands),
                  ("abort a silent model and send a new prompt", check_abort_stalled_provider),
                  ("do not replay or execute a partial model response", check_interrupted_stream),
                  ("do not dispatch tools from an unrecognized finish reason",

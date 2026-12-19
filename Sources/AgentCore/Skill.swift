@@ -100,7 +100,7 @@ public enum SkillCatalog {
         return (name, description)
     }
 
-    static func body(of text: String) -> String {
+    public static func body(of text: String) -> String {
         let lines = text.components(separatedBy: .newlines)
         guard let first = lines.first, first.trimmingCharacters(in: .whitespaces) == "---",
               let end = lines.dropFirst().firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" })
