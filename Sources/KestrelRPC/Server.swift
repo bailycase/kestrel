@@ -406,6 +406,7 @@ struct Server {
         // consuming task starts would otherwise see an idle thread and be
         // acknowledged, then dropped by the thread's own guard.
         let stream = thread.send(text, images: images)
+        transcript.promiseUser()
         out.object(["type": "agent_start"])
         out.object(["type": "turn_start"])
 
@@ -584,6 +585,7 @@ struct Server {
                 case .queueChanged(let steering, let followUp):
                     out.event(.queueUpdate(steering: steering, followUp: followUp))
                 case .settled(let aborted):
+                    transcript.settlePromises()
                     out.object(["type": "agent_end", "messages": lastAssistant.map { [$0] } ?? []])
                     out.event(.agentSettled(aborted: aborted))
                 case .failed:

@@ -18,6 +18,7 @@ final class Transcript: @unchecked Sendable {
     private var lines: [Data] = []
     private var tally = Counts()
     private var lastStamp = 0.0
+    private var promised = 0
     private let file: FileHandle?
 
     /// Opens the transcript beside `session`, or keeps it in memory without one. A session saved before
@@ -64,7 +65,9 @@ final class Transcript: @unchecked Sendable {
     private func note(_ message: [String: Any], _ data: Data) {
         lines.append(data)
         switch message["role"] as? String {
-        case "user": tally.user += 1
+        case "user":
+            tally.user += 1
+            if promised > 0 { promised -= 1 }
         case "assistant": tally.assistant += 1
         case "toolResult": tally.toolResults += 1
         default: break
@@ -72,7 +75,21 @@ final class Transcript: @unchecked Sendable {
         if let time = message["timestamp"] as? Double { lastStamp = max(lastStamp, time) }
     }
 
-    var counts: Counts { lock.withLock { tally } }
+    /// What the transcript holds, counting a prompt that was accepted and is about to be written: a host that asks
+    /// right after its prompt is taken reads it as part of the thread.
+    var counts: Counts {
+        lock.withLock {
+            var counts = tally
+            counts.user += promised
+            return counts
+        }
+    }
+
+    /// A prompt was accepted; its message follows.
+    func promiseUser() { lock.withLock { promised += 1 } }
+
+    /// The run ended: whatever was promised and never written is not coming.
+    func settlePromises() { lock.withLock { promised = 0 } }
 
     /// Writes the whole transcript to `url`, for a fork of the whole session. Never over a file that is there.
     func copy(to url: URL) {
