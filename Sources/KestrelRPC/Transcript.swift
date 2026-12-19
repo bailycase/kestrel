@@ -112,7 +112,8 @@ final class Transcript: @unchecked Sendable {
     }
 
     static func toolResult(_ result: ToolMessage, at time: Double) -> [String: Any] {
-        ["role": "toolResult", "toolCallId": result.callID, "toolName": result.name, "content": [text(result.content)],
+        ["role": "toolResult", "toolCallId": result.callID, "toolName": result.name,
+         "content": [text(result.content)] + (result.images ?? []).map { ["type": "image", "data": $0.data, "mimeType": $0.mimeType] },
          "isError": result.isError, "timestamp": time]
     }
 

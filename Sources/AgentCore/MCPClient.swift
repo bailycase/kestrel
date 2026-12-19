@@ -170,13 +170,22 @@ public final class MCPClient: @unchecked Sendable {
     /// Calls a tool and returns the text of its content blocks. A result marked
     /// `isError` throws, with the server's text as the message.
     public func callTool(name: String, arguments: JSONValue) async throws -> String {
+        try await call(name: name, arguments: arguments).text
+    }
+
+    /// Calls a tool and answers its text and the pictures it returned.
+    public func call(name: String, arguments: JSONValue) async throws -> (text: String, images: [ImageAttachment]) {
         let result = try await request(method: "tools/call", params: .object([
             "name": .string(name),
             "arguments": arguments,
         ]))
 
         var blocks: [String] = []
+        var images: [ImageAttachment] = []
         for block in result["content"]?.mcpArray ?? [] {
+            if block["type"]?.stringValue == "image", let data = block["data"]?.stringValue, let type = block["mimeType"]?.stringValue {
+                images.append(ImageAttachment(data: data, mimeType: type))
+            }
             guard block["type"]?.stringValue == "text", let text = block["text"]?.stringValue else { continue }
             blocks.append(text)
         }
@@ -186,7 +195,7 @@ public final class MCPClient: @unchecked Sendable {
             let message = text.isEmpty ? "tool \(name) reported an error" : text
             throw MCPError.serverError(code: MCPClient.toolErrorCode, message: message)
         }
-        return text
+        return (text, images)
     }
 
     /// Closes the server's stdin so it can exit, then reaps it. Safe to call

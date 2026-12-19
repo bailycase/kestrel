@@ -32,6 +32,15 @@ struct MCPClientTests {
         #expect(MCPClient.resolveExecutable("definitely-not-a-command") == "definitely-not-a-command")
     }
 
+    @Test func aToolsPicturesComeBackBesideItsText() async throws {
+        let client = try makeClient()
+        defer { client.close() }
+        _ = try await client.initialize()
+        let result = try await client.call(name: "picture", arguments: .object([:]))
+        #expect(result.text == "a screenshot")
+        #expect(result.images == [ImageAttachment(data: "aGk=", mimeType: "image/png")])
+    }
+
     @Test func initializeReturnsServerInfo() async throws {
         let client = try makeClient()
         defer { client.close() }

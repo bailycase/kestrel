@@ -289,6 +289,30 @@ public final class SessionStore: @unchecked Sendable {
                                 seed: ForkSeed(bytes: data[start..<(cut ?? start)], count: record, history: history))
     }
 
+    /// Writes a copy of the session at `source` into `directory`, as session `id` (its own when nil) of the folder
+    /// `workingDirectory` (its own when nil): how a host moves a conversation with its folder, or branches all of it.
+    /// The records are copied as they are; only the header changes. Nothing is written over, and the source stays.
+    @discardableResult
+    public static func copy(from source: URL, to directory: URL, id: String? = nil, workingDirectory: URL? = nil) throws -> URL {
+        let data = try Data(contentsOf: source)
+        // Read all of it first, so a damaged session is refused and not copied.
+        let (header, _, records) = try decode(data) { _, _, _ in }
+        let target = try path(in: directory, id: id ?? header.id)
+        let copied = Header(format: header.format, version: header.version, id: id ?? header.id,
+                            workingDirectory: workingDirectory.map(canonical) ?? header.workingDirectory, createdAt: header.createdAt)
+        var bytes = try line(copied)
+        bytes.append(data[records])
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let descriptor = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        guard descriptor >= 0 else { throw Failure.alreadyOpen }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do { try handle.write(contentsOf: bytes); try handle.synchronize() } catch {
+            try? FileManager.default.removeItem(at: target)
+            throw Failure.writeFailed
+        }
+        return target
+    }
+
     private static func canonical(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
 
     private static func line(_ value: some Encodable) throws -> Data {

@@ -532,7 +532,7 @@ public struct OpenAIProvider: ChatProvider {
         let messages: ArraySlice<Message>
         func encode(to encoder: any Encoder) throws {
             var wire = encoder.unkeyedContainer()
-            for message in messages { try wire.encode(WireMessage(message: message)) }
+            for message in Array(messages).carryingToolImagesAsUserMessages() { try wire.encode(WireMessage(message: message)) }
         }
     }
 
@@ -557,7 +557,7 @@ public struct OpenAIProvider: ChatProvider {
             if let system = request.systemPrompt, !system.isEmpty {
                 try messages.encode(["role": "system", "content": system])
             }
-            for message in request.messages { try messages.encode(WireMessage(message: message)) }
+            for message in request.messages.carryingToolImagesAsUserMessages() { try messages.encode(WireMessage(message: message)) }
             if !request.tools.isEmpty {
                 let tools = request.tools.map {
                     Tool(function: .init(name: $0.name, description: $0.description, parameters: $0.parameters))

@@ -71,4 +71,24 @@ struct TranscriptTests {
         #expect(times.count == 2 && times[0] < times[1])
         #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent("old.harness-transcript").path))
     }
+
+    @Test func aCopiedSessionOpensUnderItsNewFolderAndIDWithTheSameConversation() throws {
+        let directory = try scratch(), elsewhere = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory); try? FileManager.default.removeItem(at: elsewhere) }
+        let old = URL(fileURLWithPath: "/tmp"), new = elsewhere
+        do {
+            let session = try SessionStore(url: SessionStore.path(in: directory, id: "s"), id: "s", workingDirectory: old)
+            try session.append([.user("first"), .assistant(AssistantTurn(text: "reply"))])
+        }
+        let source = try SessionStore.path(in: directory, id: "s")
+        let copy = try SessionStore.copy(from: source, to: elsewhere, id: "branch", workingDirectory: new)
+        #expect(copy.lastPathComponent == "branch.harness-session")
+        // It opens as the new id in the new folder, which the original's would refuse.
+        let opened = try SessionStore(url: copy, id: "branch", workingDirectory: new)
+        #expect(opened.initial.context.count == 2)
+        #expect(opened.initial.header.createdAt == (try SessionStore.read(at: source)).header.createdAt)
+        #expect(throws: SessionStore.Failure.self) { try SessionStore(url: source, id: "s", workingDirectory: new) }
+        // Nothing is written over.
+        #expect(throws: SessionStore.Failure.alreadyOpen) { try SessionStore.copy(from: source, to: elsewhere, id: "branch") }
+    }
 }

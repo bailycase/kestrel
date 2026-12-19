@@ -52,6 +52,8 @@ def error(request_id, code, message):
 def call_tool(name, arguments):
     if name == "echo":
         return {"content": [{"type": "text", "text": str(arguments.get("text", ""))}]}
+    if name == "picture":
+        return {"content": [{"type": "text", "text": "a screenshot"}, {"type": "image", "data": "aGk=", "mimeType": "image/png"}]}
     if name == "fail":
         return {"content": [{"type": "text", "text": FAILURE_TEXT}], "isError": True}
     return None

@@ -50,8 +50,13 @@ package struct OpenAIResponsesProvider: ChatProvider {
                 }
             case .tool(let result):
                 let type = scriptCalls.remove(result.callID) != nil ? "custom_tool_call_output" : "function_call_output"
-                items.append(["type": .string(type), "call_id": .string(result.callID),
-                              "output": .string(result.content)])
+                var output: JSONValue = .string(result.content)
+                if let images = result.images {
+                    output = .array([["type": .string("input_text"), "text": .string(result.content)]] + images.map {
+                        ["type": .string("input_image"), "image_url": .string("data:\($0.mimeType);base64,\($0.data)")]
+                    })
+                }
+                items.append(["type": .string(type), "call_id": .string(result.callID), "output": output])
             }
         }
         var body: [String: JSONValue] = ["model": .string(request.model), "input": .array(items),

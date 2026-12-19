@@ -28,7 +28,8 @@ public struct MCPToolAdapter: Tool {
 
     public func call(arguments: JSONValue) async throws -> ToolOutput {
         do {
-            return .text(try await client.callTool(name: remoteName, arguments: arguments))
+            let result = try await client.call(name: remoteName, arguments: arguments)
+            return ToolOutput(content: result.text, images: result.images)
         } catch MCPError.serverError(let code, let message) where code == MCPClient.toolErrorCode {
             // The tool ran and said it failed: the model reads what it said, as it reads any tool's error.
             return .error(message)

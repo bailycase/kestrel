@@ -877,7 +877,8 @@ public enum AgentLoop {
             callID: call.id,
             name: call.name,
             content: preview,
-            isError: output.isError
+            isError: output.isError,
+            images: output.images
         )
     }
 

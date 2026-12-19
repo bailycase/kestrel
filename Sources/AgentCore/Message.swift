@@ -39,12 +39,42 @@ public struct ToolMessage: Sendable, Equatable, Codable {
     public var name: String
     public var content: String
     public var isError: Bool
+    /// Pictures the tool returned beside its text; nil when it returned none, which is how older sessions read.
+    public var images: [ImageAttachment]?
 
-    public init(callID: String, name: String, content: String, isError: Bool) {
+    public init(callID: String, name: String, content: String, isError: Bool, images: [ImageAttachment]? = nil) {
         self.callID = callID
         self.name = name
         self.content = content
         self.isError = isError
+        self.images = images?.isEmpty == false ? images : nil
+    }
+}
+
+extension Array where Element == Message {
+    /// For an API whose tool results are text only: after each run of tool results, their pictures as one user
+    /// message, so the model still sees them. The history itself is unchanged.
+    package func carryingToolImagesAsUserMessages() -> [Message] {
+        guard contains(where: { if case .tool(let result) = $0 { result.images != nil } else { false } }) else { return self }
+        var out: [Message] = []
+        var waiting: [(name: String, images: [ImageAttachment])] = []
+        func flush() {
+            guard !waiting.isEmpty else { return }
+            let names = waiting.map(\.name).joined(separator: ", ")
+            out.append(.userImages(text: "Images returned by \(names):", images: waiting.flatMap(\.images)))
+            waiting = []
+        }
+        for message in self {
+            if case .tool(let result) = message {
+                out.append(message)
+                if let images = result.images { waiting.append((result.name, images)) }
+            } else {
+                flush()
+                out.append(message)
+            }
+        }
+        flush()
+        return out
     }
 }
 

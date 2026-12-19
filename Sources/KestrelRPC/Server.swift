@@ -543,7 +543,7 @@ struct Server {
                 case .toolFinished(let message):
                     decodedArguments.removeValue(forKey: message.callID)
                     out.object(["type": "tool_execution_end", "toolCallId": message.callID, "toolName": message.name,
-                                "result": ["content": [Transcript.text(message.content)]], "isError": message.isError])
+                                "result": ["content": Transcript.toolResult(message, at: 0)["content"] ?? []], "isError": message.isError])
                     let result = Transcript.toolResult(message, at: transcript.stamp())
                     toolResults.append(result)
                     transcript.append(result)
@@ -924,11 +924,49 @@ public enum KestrelServer {
     #endif
 
     /// Serves one thread on stdin and stdout until stdin closes, then exits. `arguments` are harness-rpc's flags.
+    /// `--copy-session <file> --to <dir> [--id <id>] [--cwd <folder>] [--move]`: a host's way to take a conversation
+    /// with its folder (`--move` removes the original once the copy is whole) or to branch all of one under a new id,
+    /// without a server running. The transcript goes with it. Prints the new session file and exits 0, or the reason and 1.
+    static func copySession(_ arguments: [String]) -> Never {
+        var values: [String: String] = [:]
+        var move = false
+        var index = 1
+        while index < arguments.count {
+            if arguments[index] == "--move" { move = true; index += 1; continue }
+            if index + 1 < arguments.count { values[arguments[index]] = arguments[index + 1] }
+            index += 2
+        }
+        guard let first = arguments.first, let to = values["--to"] else {
+            FileHandle.standardError.write(Data("usage: --copy-session <file> --to <dir> [--id <id>] [--cwd <folder>] [--move]\n".utf8))
+            exit(2)
+        }
+        let source = URL(fileURLWithPath: first)
+        do {
+            let target = try SessionStore.copy(from: source, to: URL(fileURLWithPath: to, isDirectory: true), id: values["--id"],
+                                               workingDirectory: values["--cwd"].map { URL(fileURLWithPath: $0, isDirectory: true) })
+            let files = FileManager.default
+            let transcript = source.deletingPathExtension().appendingPathExtension(Transcript.fileExtension)
+            if files.fileExists(atPath: transcript.path) {
+                try? files.copyItem(at: transcript, to: target.deletingPathExtension().appendingPathExtension(Transcript.fileExtension))
+            }
+            if move, target.standardizedFileURL != source.standardizedFileURL {
+                try? files.removeItem(at: source)
+                try? files.removeItem(at: transcript)
+            }
+            print(target.path)
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+            exit(1)
+        }
+    }
+
     public static func main(arguments: [String]) async -> Never {
         #if os(macOS)
         if isWorkerLaunch(arguments) { CodemodeWorker.run() }
         if arguments == ["--list-models"] { await listModels() }
         #endif
+        if arguments.first == "--copy-session" { copySession(Array(arguments.dropFirst())) }
         let launch = Launch.parse(arguments)
         if !launch.useChatGPT && !launch.useAnthropicHelper && launch.providerID != "gemini" && launch.apiKey.isEmpty {
             // Metadata commands work before sign-in; a prompt fails as authentication.

@@ -125,6 +125,11 @@ package struct AnthropicProvider: ChatProvider {
                     "type": .string("tool_result"), "tool_use_id": .string(result.callID),
                     "content": .string(result.content),
                 ]
+                if let images = result.images {
+                    block["content"] = .array([["type": .string("text"), "text": .string(result.content)]] + images.map {
+                        ["type": .string("image"), "source": ["type": .string("base64"), "media_type": .string($0.mimeType), "data": .string($0.data)]]
+                    })
+                }
                 if result.isError { block["is_error"] = .bool(true) }
                 appendUser([.object(block)])
             }

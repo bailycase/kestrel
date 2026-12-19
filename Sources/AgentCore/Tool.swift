@@ -16,10 +16,13 @@ public struct ToolDefinition: Sendable, Equatable {
 public struct ToolOutput: Sendable, Equatable {
     public var content: String
     public var isError: Bool
+    /// Pictures the tool returns beside its text, such as a screenshot.
+    public var images: [ImageAttachment]
 
-    public init(content: String, isError: Bool = false) {
+    public init(content: String, isError: Bool = false, images: [ImageAttachment] = []) {
         self.content = content
         self.isError = isError
+        self.images = images
     }
 
     public static func text(_ content: String) -> ToolOutput { ToolOutput(content: content) }
