@@ -5,8 +5,8 @@ import Security
 
 // Only this transport ever receives ChatGPT account credentials. In particular,
 // an HTTP redirect cannot forward a bearer token or replay a token exchange.
-enum ChatGPTHTTP {
-    static let session: URLSession = {
+package enum ChatGPTHTTP {
+    package static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -36,8 +36,8 @@ enum ChatGPTHTTP {
     }
 }
 
-struct ChatGPTError: Error, CustomStringConvertible {
-    let description: String
+package struct ChatGPTError: Error, CustomStringConvertible {
+    package let description: String
     init(_ description: String) { self.description = description }
 }
 
@@ -61,7 +61,7 @@ package struct ChatGPTAccount: Sendable {
         self.init(directory: directory, session: ChatGPTHTTP.session)
     }
 
-    init(directory: URL, session: URLSession) {
+    package init(directory: URL, session: URLSession) {
         store = ChatGPTAccountStore(directory: directory)
         self.session = session
     }
@@ -92,6 +92,11 @@ package struct ChatGPTAccount: Sendable {
     package struct Status: Sendable {
         package let email: String?
         package let planAuthorized: Bool
+
+        init(email: String?, planAuthorized: Bool) {
+            self.email = email
+            self.planAuthorized = planAuthorized
+        }
     }
 
     package struct Model: Decodable, Sendable {
@@ -103,7 +108,9 @@ package struct ChatGPTAccount: Sendable {
 
     private struct Models: Decodable { let models: [Model] }
 
-    package func signIn(openBrowser: @escaping @MainActor @Sendable (URL) -> Bool) async throws -> Status {
+    /// With `requirePlan`, tokens that lack plan usage never replace tokens that have it.
+    package func signIn(openBrowser: @escaping @MainActor @Sendable (URL) -> Bool, pasted: AsyncStream<String>? = nil,
+                        requirePlan: Bool = false, timeout: Duration = .seconds(180)) async throws -> Status {
         let snapshot = try await store.locked { state in
             if let state { return state }
             let state = State()
@@ -112,7 +119,7 @@ package struct ChatGPTAccount: Sendable {
         }
         let attempt = try ChatGPTAuthorization(registration: snapshot.registration, hostID: snapshot.hostID,
                                                askConsentAgain: snapshot.tokens?.hasPlan == false)
-        let callback = try await attempt.authorize(openBrowser: openBrowser)
+        let callback = try await attempt.authorize(openBrowser: openBrowser, pasted: pasted, timeout: timeout)
         let (data, status) = try await form(Self.tokenURL, [
             "grant_type": "authorization_code", "client_id": callback.clientID, "code": callback.code,
             "code_verifier": attempt.verifier, "redirect_uri": callback.redirect, "resource": Self.resource,
@@ -131,6 +138,10 @@ package struct ChatGPTAccount: Sendable {
                   current.tokens?.refresh == snapshot.tokens?.refresh, current.tokens?.id == snapshot.tokens?.id else {
                 throw ChatGPTError("The saved ChatGPT connection changed during sign-in. Try again.")
             }
+            if requirePlan, !tokens.hasPlan, current.tokens?.hasPlan == true {
+                throw ChatGPTError("ChatGPT plan usage wasn't authorized. Your previous sign-in is unchanged.")
+            }
+            try Task.checkCancellation()
             var next = current
             next.registration = Registration(clientID: callback.clientID, subject: account.subject, email: account.email)
             next.tokens = tokens
@@ -184,6 +195,15 @@ package struct ChatGPTAccount: Sendable {
         try await store.locked { state in
             guard let tokens = state?.tokens, state?.registration != nil else { return false }
             return tokens.hasPlan && (tokens.expiresAt > Date() || tokens.refresh != nil)
+        }
+    }
+
+    /// What is saved on this Mac, without contacting OpenAI. Nil when plan usage is not authorized.
+    package func localStatus() async throws -> Status? {
+        try await store.locked { state in
+            guard let tokens = state?.tokens, let registration = state?.registration,
+                  tokens.hasPlan, tokens.expiresAt > Date() || tokens.refresh != nil else { return nil }
+            return Status(email: registration.email, planAuthorized: true)
         }
     }
 

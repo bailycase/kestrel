@@ -81,13 +81,36 @@ struct ChatGPTAuthorization: Sendable {
         return Callback(code: code, clientID: clientID, redirect: Self.redirect(port))
     }
 
-    private enum Event: Sendable { case ready(UInt16), callback(Callback) }
+    /// A pasted redirect from a browser on another machine. It is held to the same
+    /// state check as a loopback request, and must name this attempt's own port.
+    func parsePasted(_ text: String, port: UInt16) throws -> Callback? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 8_192 else { return nil }
+        let target: String
+        if trimmed.contains("://") {
+            guard let parts = URLComponents(string: trimmed), parts.scheme == "http",
+                  parts.host == "127.0.0.1" || parts.host == "localhost", parts.port == Int(port),
+                  parts.user == nil, parts.password == nil, parts.path == Self.callbackPath,
+                  parts.fragment == nil, let query = parts.percentEncodedQuery else { return nil }
+            target = Self.callbackPath + "?" + query
+        } else if trimmed.hasPrefix("/") {
+            target = trimmed
+        } else {
+            target = Self.callbackPath + "?" + (trimmed.hasPrefix("?") ? String(trimmed.dropFirst()) : trimmed)
+        }
+        return try parse(target, port: port)
+    }
 
-    func authorize(openBrowser: @escaping @MainActor @Sendable (URL) -> Bool) async throws -> Callback {
+    private enum Event: Sendable { case ready(UInt16), callback(Callback), pasted(String) }
+    private static let maxPastes = 32
+
+    func authorize(openBrowser: @escaping @MainActor @Sendable (URL) -> Bool, pasted: AsyncStream<String>? = nil,
+                   timeout: Duration = .seconds(180)) async throws -> Callback {
+        try Task.checkCancellation()
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: params)
-        let (events, sink) = AsyncThrowingStream<Event, Error>.makeStream(bufferingPolicy: .bufferingOldest(2))
+        let (events, sink) = AsyncThrowingStream<Event, Error>.makeStream(bufferingPolicy: .bufferingOldest(Self.maxPastes + 4))
         let queue = DispatchQueue(label: "kestrel.chatgpt.callback")
         listener.stateUpdateHandler = { [weak listener] status in
             switch status {
@@ -121,25 +144,49 @@ struct ChatGPTAuthorization: Sendable {
         }
         listener.start(queue: queue)
         defer { listener.cancel(); sink.finish() }
-        return try await withThrowingTaskGroup(of: Callback.self) { group in
+        return try await withThrowingTaskGroup(of: Callback?.self) { group in
             group.addTask {
+                var port: UInt16?
+                var queued: [String] = []
                 for try await event in events {
                     switch event {
-                    case .ready(let port):
-                        guard await openBrowser(url(port: port)) else { throw ChatGPTError("Could not open the browser for ChatGPT sign-in") }
+                    case .ready(let ready):
+                        port = ready
+                        guard await openBrowser(url(port: ready)) else { throw ChatGPTError("Could not open the browser for ChatGPT sign-in") }
+                        for text in queued { if let callback = try parsePasted(text, port: ready) { return callback } }
+                        queued = []
+                    case .pasted(let text):
+                        if let port {
+                            if let callback = try parsePasted(text, port: port) { return callback }
+                        } else {
+                            queued.append(text)
+                        }
                     case .callback(let callback): return callback
                     }
                 }
                 try Task.checkCancellation()
                 throw ChatGPTError("The ChatGPT sign-in callback closed")
             }
+            if let pasted {
+                group.addTask {
+                    var count = 0
+                    for await text in pasted {
+                        count += 1
+                        if count > Self.maxPastes { break }
+                        sink.yield(.pasted(text))
+                    }
+                    return nil
+                }
+            }
             group.addTask {
-                try await Task.sleep(for: .seconds(180))
-                throw ChatGPTError("ChatGPT sign-in timed out. Run `kestrel login openai` again.")
+                try await Task.sleep(for: timeout)
+                throw ChatGPTError("ChatGPT sign-in timed out. Try signing in again.")
             }
             defer { group.cancelAll() }
-            guard let callback = try await group.next() else { throw CancellationError() }
-            return callback
+            while let result = try await group.next() {
+                if let callback = result { return callback }
+            }
+            throw CancellationError()
         }
     }
 

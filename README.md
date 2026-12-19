@@ -383,6 +383,22 @@ of every provider that is set up on this Mac as one JSON object
 (`{"version":1,"models":[{"provider","id","name","reasoning","thinkingLevels","images"}]}`)
 and exits, for a host's model picker.
 
+A host that keeps provider keys itself (for example in the Keychain) passes them
+in memory: `KestrelServer.main(arguments:apiKeys:)` takes `["kimi": key, ...]`.
+A key is used only for `anthropic`, `openai-api`, `kimi` or `deepseek` at that
+provider's own endpoint, never with `--base-url`, and a launch's `--api-key`
+wins. `--list-models` then also lists those providers' live catalogs (an
+unreadable one is left out), and Gemini models when `GOOGLE_CLOUD_PROJECT` is
+set and Kestrel's Google account is signed in.
+
+`KestrelAccounts` (macOS) serves a settings screen: `chatGPTEmail()`,
+`signInChatGPT(openBrowser:)` (optionally with `callback:` to paste a redirect
+from a browser on another machine), `signOutChatGPT()`, the same three for
+Google Cloud (`googleCloudEmail`, `signInGoogleCloud`, `signOutGoogleCloud`,
+using the installed Cloud CLI without a terminal), and `validateKey(_:provider:)`.
+Errors are `KestrelAccountError` or `CancellationError`, and never contain a
+credential.
+
 `SessionStore.fork` copies through a chosen record into a new session ID,
 preserving the transcript and checkpoints up to that point without changing
 the source.

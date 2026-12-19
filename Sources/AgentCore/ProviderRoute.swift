@@ -34,7 +34,7 @@ package struct ProviderRoute {
             }
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             let (data, status) = try await ChatGPTHTTP.data(request, session: session, maxBytes: remaining)
-            guard status == 200 else { throw Invalid("Catalog HTTP \(status)") }
+            guard status == 200 else { throw Invalid("Catalog HTTP \(status)", status: status) }
             remaining -= data.count
             let page = try JSONDecoder().decode(Page.self, from: data)
             for model in page.data where !model.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -53,9 +53,31 @@ package struct ProviderRoute {
     }
     #endif
 
+    /// The only destinations that may receive a key a host supplies in memory.
+    package static let trustedEndpoints = [
+        "anthropic": "https://api.anthropic.com/v1", "deepseek": "https://api.deepseek.com",
+        "kimi": "https://api.moonshot.ai/v1", "openai-api": "https://api.openai.com/v1",
+    ]
+
+    /// A key that can go in one header: visible ASCII only, no spaces or line breaks.
+    package static func isUsableKey(_ key: String) -> Bool {
+        !key.isEmpty && key.utf8.count <= 4_096 && key.utf8.allSatisfy { (33...126).contains($0) }
+    }
+
+    /// The host's key for this route, only if the route still points at its provider's fixed endpoint.
+    package func trustedKey(from keys: [String: String]) -> String? {
+        guard Self.trustedEndpoints[id] == endpoint.absoluteString, let key = keys[id], Self.isUsableKey(key) else { return nil }
+        return key
+    }
+
     package struct Invalid: Error, CustomStringConvertible {
         package let description: String
-        init(_ reason: String) { description = reason }
+        /// The HTTP status of a catalog request that was refused, if that is what failed.
+        package let status: Int?
+        init(_ reason: String, status: Int? = nil) {
+            description = reason
+            self.status = status
+        }
     }
 
     package init(name: String?, base: String?, key: String?, environment: [String: String]) throws {

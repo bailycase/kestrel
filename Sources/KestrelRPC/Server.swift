@@ -764,7 +764,9 @@ struct Launch {
     var mcpTimeout: Double = 30
     var cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 
-    static func parse(_ arguments: [String]) -> Launch {
+    /// `apiKeys` are keys a host holds in memory, by provider ID. One is used only for that provider's own fixed
+    /// endpoint, and never when this launch names its own base URL or key.
+    static func parse(_ arguments: [String], apiKeys: [String: String] = [:]) -> Launch {
         var launch = Launch()
         var index = 0
         var modelSpecified = false
@@ -873,8 +875,8 @@ struct Launch {
             if launch.providerID != nil, route.id != "deepseek", !modelSpecified || launch.model.isEmpty { optionError("pass --model for this provider") }
             launch.providerID = route.id
             launch.baseURL = route.endpoint
-            launch.apiKey = route.key
-            if route.id == "anthropic", route.key.isEmpty, !keySpecified {
+            launch.apiKey = (!keySpecified && base == nil ? route.trustedKey(from: apiKeys) : nil) ?? route.key
+            if route.id == "anthropic", launch.apiKey.isEmpty, !keySpecified {
                 #if os(macOS)
                 launch.useAnthropicHelper = true
                 #else
@@ -900,7 +902,7 @@ public enum KestrelServer {
     #if os(macOS)
     /// Prints the models of every provider that is set up on this Mac, as one JSON object, and exits: for a host's model
     /// picker. A provider whose list can't be read is left out; nothing here signs in or prompts.
-    static func listModels() async -> Never {
+    static func listModels(apiKeys: [String: String] = [:]) async -> Never {
         let levels = ["low", "medium", "high", "max"]
         var models: [[String: Any]] = []
         if let helper = AnthropicCredentialHelper.installed(), await helper.ready(), let listed = try? await helper.models() {
@@ -914,14 +916,63 @@ public enum KestrelServer {
         }
         let environment = ProcessInfo.processInfo.environment
         if let route = try? ProviderRoute(name: "deepseek", base: nil, key: nil, environment: environment), !route.key.isEmpty {
-            models += ModelCatalog.known.map { info in
-                ["provider": "deepseek", "id": info.id, "name": info.name, "reasoning": info.supportsThinking,
-                 "thinkingLevels": info.thinkingLevels, "images": info.supportsImages, "contextWindow": info.contextWindow]
-            }
+            models += ModelCatalog.known.map(deepSeekEntry)
         }
+        models += await keyedModels(apiKeys: apiKeys)
+        models += await geminiModels(environment: environment)
+        models = uniqueModels(models)
         let data = (try? JSONSerialization.data(withJSONObject: ["version": 1, "models": models], options: .sortedKeys)) ?? Data("{}".utf8)
         FileHandle.standardOutput.write(data + Data([10]))
         exit(0)
+    }
+
+    private static func deepSeekEntry(_ info: ModelInfo) -> [String: Any] {
+        ["provider": "deepseek", "id": info.id, "name": info.name, "reasoning": info.supportsThinking,
+         "thinkingLevels": info.thinkingLevels, "images": info.supportsImages, "contextWindow": info.contextWindow]
+    }
+
+    /// Live catalogs of the providers a host holds a key for. One that can't be read is left out, with no detail
+    /// kept: an error could echo the request. Providers are asked together and listed in a fixed order.
+    static func keyedModels(apiKeys: [String: String], session: URLSession = ChatGPTHTTP.session) async -> [[String: Any]] {
+        let order = ["anthropic", "openai-api", "kimi", "deepseek"]
+        let lists = await withTaskGroup(of: (Int, [String]).self) { group in
+            for (index, id) in order.enumerated() {
+                guard let key = apiKeys[id], ProviderRoute.isUsableKey(key) else { continue }
+                group.addTask {
+                    guard let route = try? ProviderRoute(name: id, base: nil, key: key, environment: [:]),
+                          route.trustedKey(from: [id: key]) != nil,
+                          let ids = try? await route.availableIDs(session: session) else { return (index, []) }
+                    return (index, ids)
+                }
+            }
+            var results: [(Int, [String])] = []
+            for await result in group { results.append(result) }
+            return results.sorted { $0.0 < $1.0 }
+        }
+        return lists.flatMap { entry in entry.1.map { modelEntry(provider: order[entry.0], id: $0) } }
+    }
+
+    private static func modelEntry(provider: String, id: String) -> [String: Any] {
+        if provider == "deepseek", let info = ModelCatalog.model(id: id) { return deepSeekEntry(info) }
+        return ["provider": provider, "id": id, "name": id, "reasoning": false, "thinkingLevels": [String](), "images": false]
+    }
+
+    /// Gemini models, when a Cloud project is set and Kestrel's own Google account is signed in.
+    static func geminiModels(environment: [String: String], cli: GoogleCloudCLI = .standard,
+                             session: URLSession = ChatGPTHTTP.session, catalog: URL = GeminiCatalog.publisherModels,
+                             token: (@Sendable () async throws -> String)? = nil) async -> [[String: Any]] {
+        guard (try? ProviderRoute(name: "gemini", base: nil, key: nil, environment: environment)) != nil,
+              let project = environment["GOOGLE_CLOUD_PROJECT"],
+              (try? await cli.activeAccount()) != nil,
+              let bearer = try? await (token ?? { try await GoogleAccount.shared.accessToken() })(),
+              let ids = try? await GeminiCatalog.ids(token: bearer, project: project, session: session, catalog: catalog) else { return [] }
+        return ids.map { modelEntry(provider: "gemini", id: $0) }
+    }
+
+    /// The first of two models with the same provider and ID wins, so a sign-in or helper outranks a typed key.
+    static func uniqueModels(_ models: [[String: Any]]) -> [[String: Any]] {
+        var seen = Set<String>()
+        return models.filter { seen.insert("\($0["provider"] ?? "")\u{0}\($0["id"] ?? "")").inserted }
     }
     #endif
 
@@ -963,13 +1014,16 @@ public enum KestrelServer {
         }
     }
 
-    public static func main(arguments: [String]) async -> Never {
+    /// `apiKeys` maps a provider ID to a key the host read itself, for example from the Keychain. They stay in this
+    /// process: never in the environment or arguments. A key is used only for `anthropic`, `openai-api`, `kimi` or
+    /// `deepseek` at their own fixed endpoints, and a launch's own `--api-key` or `--base-url` keeps priority.
+    public static func main(arguments: [String], apiKeys: [String: String] = [:]) async -> Never {
         #if os(macOS)
         if isWorkerLaunch(arguments) { CodemodeWorker.run() }
-        if arguments == ["--list-models"] { await listModels() }
+        if arguments == ["--list-models"] { await listModels(apiKeys: apiKeys) }
         #endif
         if arguments.first == "--copy-session" { copySession(Array(arguments.dropFirst())) }
-        let launch = Launch.parse(arguments)
+        let launch = Launch.parse(arguments, apiKeys: apiKeys)
         if !launch.useChatGPT && !launch.useAnthropicHelper && launch.providerID != "gemini" && launch.apiKey.isEmpty {
             // Metadata commands work before sign-in; a prompt fails as authentication.
             FileHandle.standardError.write(Data("harness-rpc: no API key in the environment; prompts will fail\n".utf8))
