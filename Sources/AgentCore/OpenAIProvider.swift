@@ -245,6 +245,8 @@ public struct OpenAIProvider: ChatProvider {
     }
 
     var googleToken: (@Sendable (String?) async throws -> String)?
+    /// Set only for OpenAI's own API, which takes `service_tier`.
+    package var speed: ServiceTierSetting?
 
     package init(baseURL: URL, apiKey: String, providerID: String?) {
         #if os(macOS)
@@ -439,6 +441,8 @@ public struct OpenAIProvider: ChatProvider {
     }
 
     private func makeURLRequest(_ request: ChatRequest, history: EncodedHistory?, scope: UUID?) throws -> URLRequest {
+        var request = request
+        request.serviceTier = speed?.wireValue
         var urlRequest = URLRequest(url: chatCompletionsURL)
         urlRequest.httpMethod = "POST"
         urlRequest.timeoutInterval = 180
@@ -469,6 +473,8 @@ public struct OpenAIProvider: ChatProvider {
             let insertion: Int
             let scope: UUID?
             let systemPrompt: String?
+            /// The speed is in the envelope, so a change mid-run must not reuse the old one.
+            let serviceTier: String?
         }
         private let lock = NSLock()
         private var entry: Entry?
@@ -476,7 +482,7 @@ public struct OpenAIProvider: ChatProvider {
 
         func encode(_ request: ChatRequest, scope: UUID?, with encoder: JSONEncoder) throws -> Data {
             try lock.withLock {
-                if let old = entry, request.messages.count >= old.messageCount,
+                if let old = entry, request.messages.count >= old.messageCount, old.serviceTier == request.serviceTier,
                    old.scope == scope || matchesEnvelope(request, entry: old, with: encoder) {
                     if request.messages.count == old.messageCount { return old.body }
                     let extra = try encoder.encode(WireMessages(messages: request.messages.dropFirst(old.messageCount)))
@@ -489,7 +495,7 @@ public struct OpenAIProvider: ChatProvider {
                         let insertion = body.count
                         body.append(old.body[old.insertion...])
                         entry = Entry(body: body, messageCount: request.messages.count, insertion: insertion,
-                                      scope: scope, systemPrompt: request.systemPrompt)
+                                      scope: scope, systemPrompt: request.systemPrompt, serviceTier: request.serviceTier)
                         return body
                     }
                 }
@@ -506,7 +512,7 @@ public struct OpenAIProvider: ChatProvider {
                 guard let tail = encodeEnvelope(request, with: encoder) else { return body }
                 if tail.first == 93, body.suffix(tail.count) == tail {
                     entry = Entry(body: body, messageCount: request.messages.count, insertion: body.count - tail.count,
-                                  scope: scope, systemPrompt: request.systemPrompt)
+                                  scope: scope, systemPrompt: request.systemPrompt, serviceTier: request.serviceTier)
                 }
                 return body
             }
@@ -538,7 +544,7 @@ public struct OpenAIProvider: ChatProvider {
 
     private struct RequestBody: Encodable {
         let request: ChatRequest
-        enum Key: String, CodingKey { case model, messages, stream, stream_options, tools, thinking, reasoning_effort }
+        enum Key: String, CodingKey { case model, messages, stream, stream_options, tools, thinking, reasoning_effort, service_tier }
         struct Tool: Encodable {
             let type = "function"
             let function: Definition
@@ -553,6 +559,7 @@ public struct OpenAIProvider: ChatProvider {
             try wire.encode(request.model, forKey: .model)
             try wire.encode(true, forKey: .stream)
             try wire.encode(["include_usage": true], forKey: .stream_options)
+            try wire.encodeIfPresent(request.serviceTier, forKey: .service_tier)
             var messages = wire.nestedUnkeyedContainer(forKey: .messages)
             if let system = request.systemPrompt, !system.isEmpty {
                 try messages.encode(["role": "system", "content": system])

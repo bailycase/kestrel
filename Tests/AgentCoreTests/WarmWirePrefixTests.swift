@@ -101,12 +101,14 @@ struct WarmWirePrefixTests {
     }
 
     @Test func warmRequestsPreserveSchemaChangesAndCompactedHistory() async throws {
-        WarmWireFixture.prepare(Array(repeating: .text("fixture response"), count: 6))
+        WarmWireFixture.prepare(Array(repeating: .text("fixture response"), count: 7))
         defer { WarmWireFixture.prepare([]) }
         let session = fixtureSession()
         defer { session.invalidateAndCancel() }
         let tool = MutableDefinition()
-        let provider = OpenAIProvider(baseURL: URL(string: "https://wire-prefix.invalid")!, apiKey: "fixture", session: session)
+        let speed = ServiceTierSetting()
+        var provider = OpenAIProvider(baseURL: URL(string: "https://wire-prefix.invalid")!, apiKey: "fixture", session: session)
+        provider.speed = speed
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("wire-prefix-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -140,6 +142,13 @@ struct WarmWirePrefixTests {
                                     tools: [tool.definition], model: "other-fixture", thinking: "high")
         _ = try await run(thread, "new options")
         #expect(WarmWireFixture.requests().last == fifth)
+        // A speed change reaches the next request, not a cached envelope.
+        speed.isFast = true
+        let sixth = try requestBody(provider, messages: thread.messages() + [.user("faster")],
+                                    tools: [tool.definition], model: "other-fixture", thinking: "high")
+        _ = try await run(thread, "faster")
+        #expect(WarmWireFixture.requests().last == sixth)
+        #expect(String(decoding: sixth, as: UTF8.self).contains(#""service_tier":"priority""#))
         #expect(try SessionStore.read(at: journal).context == thread.messages())
     }
 

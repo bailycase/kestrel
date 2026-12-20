@@ -94,6 +94,20 @@ caps, registered, state = map(json.loads, launch('--no-builtin-tools', '--provid
 assert caps['data']['hostTools'] and not caps['data']['tools'] and registered['success']
 assert state['data']['model']['thinkingLevelMap']['max'] == 'max'
 
+# Speed: ChatGPT and OpenAI's own API take it at launch and live; nothing else does.
+speeds = [{'type': 'get_state'}, {'type': 'set_service_tier', 'tier': 'fast'}, {'type': 'get_state'},
+          {'type': 'set_service_tier', 'tier': 'warp'}]
+for provider in ['openai', 'openai-api']:
+    state, changed, after, refused = map(json.loads, launch('--provider', provider, '--model', 'example', '--speed', 'standard',
+                                                            records=speeds).stdout.splitlines())
+    assert state['data']['serviceTier'] == 'standard' and state['data']['model']['serviceTiers'] == ['standard', 'fast']
+    assert changed['success'] and after['data']['serviceTier'] == 'fast' and not refused['success']
+state, changed = map(json.loads, launch('--provider', 'deepseek', '--model', 'example', records=speeds[:2]).stdout.splitlines())
+assert 'serviceTier' not in state['data'] and 'serviceTiers' not in state['data']['model'] and not changed['success']
+for args in [['--provider=deepseek', '--speed=fast'], ['--provider=openai-api', '--speed=fast', '--base-url=https://invalid.test'],
+             ['--provider=openai', '--speed=warp']]:
+    assert launch(*args, '--model=example').returncode != 0, args
+
 for args in [['--provider=openai', '--api-key=bad'], ['--provider=gemini', '--api-key=bad'],
              ['--provider=anthropic', '--base-url=https://invalid.test'],
              ['--provider=local', '--base-url=http://invalid.test'], ['--provider=local']]:

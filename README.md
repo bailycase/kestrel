@@ -36,7 +36,7 @@ swift build -c release --product kestrel
 
 Complete the browser sign-in and allow plan usage. Use the model ID in the
 first column of the list. `--tui`, `--continue`, and
-`harness-rpc --provider openai --model MODEL_FROM_LIST` use the same connection. `--speed fast` requests faster generation and may consume more plan credits. Omit it or use `--speed standard` for normal service. Speed is independent of `--thinking` and applies to this launch only.
+`harness-rpc --provider openai --model MODEL_FROM_LIST` use the same connection. `--speed fast` requests faster generation and may consume more plan credits. Omit it or use `--speed standard` for normal service. Speed is independent of `--thinking`. `--provider openai-api` takes `--speed` too, at OpenAI's own endpoint only. Over RPC, `set_service_tier` with `{"tier":"fast"}` or `"standard"` changes it from the next model call; `get_state` reports `serviceTier`, and the model's `serviceTiers` lists what it takes.
 Use the same model when resuming a ChatGPT conversation.
 
 ### Provider discovery

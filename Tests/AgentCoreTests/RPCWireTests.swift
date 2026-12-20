@@ -31,6 +31,7 @@ struct RPCWireTests {
             .getAvailableThinkingLevels,
             .setModel(provider: "anthropic", modelId: "claude-sonnet-4-20250514"),
             .setThinkingLevel(level: "high"),
+            .setServiceTier(tier: "fast"),
             .compact(),
             .compact(customInstructions: "Focus on code changes"),
             .setAutoCompaction(enabled: true),

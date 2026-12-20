@@ -60,6 +60,8 @@ struct Server {
     let sessionFile: URL?
     let contextWindow: Int
     let maxOutput: Int
+    /// Nil where the provider has no speeds.
+    let speed: ServiceTierSetting?
 
     private let catalogRequests = DispatchGroup()
 
@@ -283,6 +285,17 @@ struct Server {
         case .setThinkingLevel(let level):
             thread.setThinkingLevel(level)
             respond(id: id, command: "set_thinking_level")
+        case .setServiceTier(let tier):
+            guard let speed else {
+                respond(id: id, command: "set_service_tier", success: false, error: "\(providerLabel) has no speeds")
+                return
+            }
+            guard ServiceTierSetting.tiers.contains(tier) else {
+                respond(id: id, command: "set_service_tier", success: false, error: "Speed must be standard or fast")
+                return
+            }
+            speed.isFast = tier == "fast"
+            respond(id: id, command: "set_service_tier", data: ["serviceTier": speed.tier])
         case .compact(let instructions):
             Task {
                 out.event(.compactionStart(reason: "manual"))
@@ -673,8 +686,10 @@ struct Server {
 
     private func stateData() -> [String: Any] {
         let snapshot = thread.snapshot()
+        var model = modelObject(snapshot.model)
+        if speed != nil { model["serviceTiers"] = ServiceTierSetting.tiers }
         var data: [String: Any] = [
-            "model": modelObject(snapshot.model),
+            "model": model,
             "isStreaming": snapshot.isStreaming,
             "isCompacting": snapshot.isCompacting,
             "steeringMode": "all",
@@ -687,6 +702,7 @@ struct Server {
         if let thinking = snapshot.thinkingLevel {
             data["thinkingLevel"] = thinking
         }
+        if let speed { data["serviceTier"] = speed.tier }
         if let file = sessionFile {
             data["sessionFile"] = file.path
         }
@@ -857,8 +873,8 @@ struct Launch {
         if noSession { launch.sessionDirectory = nil }
         if noSkills || launch.noTools { launch.skillsDirectories = [] }
         if launch.noBuiltins { launch.subagents = false; launch.mcpCommands = [] }
-        if let speed = launch.speed, !launch.useChatGPT || !["standard", "fast"].contains(speed) {
-            optionError("--speed requires --provider openai and standard or fast")
+        if let speed = launch.speed, !ServiceTierSetting.tiers.contains(speed) {
+            optionError("--speed takes standard or fast")
         }
         if launch.useChatGPT {
             #if os(macOS)
@@ -875,6 +891,10 @@ struct Launch {
             if launch.providerID != nil, route.id != "deepseek", !modelSpecified || launch.model.isEmpty { optionError("pass --model for this provider") }
             launch.providerID = route.id
             launch.baseURL = route.endpoint
+            // Only OpenAI's own API takes a speed; another endpoint might reject or misread the field.
+            if launch.speed != nil, route.id != "openai-api" || base != nil {
+                optionError("--speed requires --provider openai or openai-api")
+            }
             launch.apiKey = (!keySpecified && base == nil ? route.trustedKey(from: apiKeys) : nil) ?? route.key
             if route.id == "anthropic", launch.apiKey.isEmpty, !keySpecified {
                 #if os(macOS)
@@ -911,7 +931,7 @@ public enum KestrelServer {
         }
         let chatGPT = ChatGPTAccount()
         if (try? await chatGPT.localPlanAuthorized()) == true, let listed = try? await chatGPT.models() {
-            models += listed.map { ["provider": "openai", "id": $0.slug, "name": $0.displayName, "reasoning": true,
+            models += listed.map { ["provider": "openai", "id": $0.slug, "name": $0.displayName, "reasoning": true, "serviceTiers": ServiceTierSetting.tiers,
                                     "thinkingLevels": levels, "images": true] }
         }
         let environment = ProcessInfo.processInfo.environment
@@ -954,7 +974,15 @@ public enum KestrelServer {
 
     private static func modelEntry(provider: String, id: String) -> [String: Any] {
         if provider == "deepseek", let info = ModelCatalog.model(id: id) { return deepSeekEntry(info) }
-        return ["provider": provider, "id": id, "name": id, "reasoning": false, "thinkingLevels": [String](), "images": false]
+        var entry: [String: Any] = ["provider": provider, "id": id, "name": id, "reasoning": false, "thinkingLevels": [String](), "images": false]
+        if provider == "openai-api", isChatModel(id) { entry["serviceTiers"] = ServiceTierSetting.tiers }
+        return entry
+    }
+
+    /// OpenAI lists images, audio and embeddings beside chat models; only a chat model takes a speed.
+    static func isChatModel(_ id: String) -> Bool {
+        let lower = id.lowercased()
+        return !["image", "realtime", "audio", "tts", "transcribe", "whisper", "embedding", "moderation", "dall-e"].contains { lower.contains($0) }
     }
 
     /// Gemini models, when a Cloud project is set and Kestrel's own Google account is signed in.
@@ -1041,14 +1069,20 @@ public enum KestrelServer {
         }
         let sessionFile = session?.url
 
+        // ChatGPT, and OpenAI's own API at its own endpoint, take a speed; nothing else does.
+        let speed = launch.useChatGPT || (launch.providerID == "openai-api"
+            && ProviderRoute.trustedEndpoints["openai-api"] == launch.baseURL.absoluteString)
+            ? ServiceTierSetting(fast: launch.speed == "fast") : nil
         let provider: any ChatProvider
         #if os(macOS)
-        if launch.useChatGPT {
-            provider = OpenAIResponsesProvider(fast: launch.speed == "fast")
+        if launch.useChatGPT, let speed {
+            provider = OpenAIResponsesProvider(account: ChatGPTAccount(), speed: speed)
         } else if launch.useAnthropicHelper {
             provider = AnthropicProvider()
         } else {
-            provider = OpenAIProvider(baseURL: launch.baseURL, apiKey: launch.apiKey, providerID: launch.providerID)
+            var compatible = OpenAIProvider(baseURL: launch.baseURL, apiKey: launch.apiKey, providerID: launch.providerID)
+            compatible.speed = speed
+            provider = compatible
         }
         #else
         provider = OpenAIProvider(baseURL: launch.baseURL, apiKey: launch.apiKey)
@@ -1158,7 +1192,8 @@ public enum KestrelServer {
             sessionID: launch.sessionID,
             sessionFile: sessionFile,
             contextWindow: ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000,
-            maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000
+            maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000,
+            speed: speed
         ).run()
         exit(0)
     }

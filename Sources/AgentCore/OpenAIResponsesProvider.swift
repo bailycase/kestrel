@@ -9,14 +9,22 @@ package struct OpenAIResponsesProvider: ChatProvider {
     private static let endpoint = URL(string: "https://api.openai.com/v1/responses")!
     static let toolNamespace = "workspace"
 
-    private let fast: Bool
+    private let speed: ServiceTierSetting
 
     package init(account: ChatGPTAccount = ChatGPTAccount(), fast: Bool = false) {
-        self.init(accessToken: { try await account.accessToken() }, session: ChatGPTHTTP.session, fast: fast)
+        self.init(account: account, speed: ServiceTierSetting(fast: fast))
+    }
+
+    package init(account: ChatGPTAccount, speed: ServiceTierSetting) {
+        self.init(accessToken: { try await account.accessToken() }, session: ChatGPTHTTP.session, speed: speed)
     }
 
     init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, fast: Bool = false) {
-        self.fast = fast
+        self.init(accessToken: accessToken, session: session, speed: ServiceTierSetting(fast: fast))
+    }
+
+    init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, speed: ServiceTierSetting) {
+        self.speed = speed
         self.accessToken = accessToken
         self.session = session
     }
@@ -61,7 +69,7 @@ package struct OpenAIResponsesProvider: ChatProvider {
         }
         var body: [String: JSONValue] = ["model": .string(request.model), "input": .array(items),
                                          "store": .bool(false), "stream": .bool(true)]
-        if fast { body["service_tier"] = .string("priority") }
+        if let tier = speed.wireValue { body["service_tier"] = .string(tier) }
         if let system = request.systemPrompt, !system.isEmpty { body["instructions"] = .string(system) }
         if !request.tools.isEmpty {
             let functions: [JSONValue] = request.tools.map {

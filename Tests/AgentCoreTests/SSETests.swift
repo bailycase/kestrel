@@ -353,6 +353,22 @@ struct WireEncodingTests {
         }
     }
 
+    @Test func carriesOpenAISpeedOnlyWhenFastAndFollowsAChange() throws {
+        var provider = OpenAIProvider(baseURL: URL(string: "https://example.com")!, apiKey: "k")
+        let request = ChatRequest(model: "m", messages: [.user("hi")])
+        func tier() throws -> Any? {
+            (try JSONSerialization.jsonObject(with: provider.makeURLRequest(request).httpBody!) as! [String: Any])["service_tier"]
+        }
+        #expect(try tier() == nil)
+        let speed = ServiceTierSetting()
+        provider.speed = speed
+        #expect(try tier() == nil)
+        speed.isFast = true
+        #expect(try tier() as? String == "priority")
+        speed.isFast = false
+        #expect(try tier() == nil)
+    }
+
     @Test func putsSystemPromptFirst() throws {
         let provider = OpenAIProvider(baseURL: URL(string: "https://example.com")!, apiKey: "k")
         let request = ChatRequest(model: "m", systemPrompt: "be brief", messages: [.user("hi")])

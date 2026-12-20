@@ -55,6 +55,8 @@ public enum RPCCommand: Sendable, Hashable, Codable {
     /// The model's configured `id`, with the provider that serves it.
     case setModel(provider: String, modelId: String)
     case setThinkingLevel(level: String)
+    /// `standard` or `fast`, from the next model call. Refused where the provider has no speeds.
+    case setServiceTier(tier: String)
     /// Summarize the conversation now.
     case compact(customInstructions: String? = nil)
     /// Turn automatic compaction on or off.
@@ -82,6 +84,7 @@ public enum RPCCommand: Sendable, Hashable, Codable {
         case .getAvailableThinkingLevels: return "get_available_thinking_levels"
         case .setModel: return "set_model"
         case .setThinkingLevel: return "set_thinking_level"
+        case .setServiceTier: return "set_service_tier"
         case .compact: return "compact"
         case .setAutoCompaction: return "set_auto_compaction"
         case .getCommands: return "get_commands"
@@ -93,7 +96,7 @@ public enum RPCCommand: Sendable, Hashable, Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case type, message, streamingBehavior, images, provider, modelId, level, customInstructions
+        case type, message, streamingBehavior, images, provider, modelId, level, tier, customInstructions
         case id, enabled, tools, content, isError, chunk
     }
 
@@ -130,6 +133,8 @@ public enum RPCCommand: Sendable, Hashable, Codable {
             )
         case "set_thinking_level":
             self = .setThinkingLevel(level: (try? c.decode(String.self, forKey: .level)) ?? "")
+        case "set_service_tier":
+            self = .setServiceTier(tier: (try? c.decode(String.self, forKey: .tier)) ?? "")
         case "compact":
             self = .compact(customInstructions: try? c.decode(String.self, forKey: .customInstructions))
         case "set_auto_compaction":
@@ -168,6 +173,8 @@ public enum RPCCommand: Sendable, Hashable, Codable {
             try c.encode(modelId, forKey: .modelId)
         case .setThinkingLevel(let level):
             try c.encode(level, forKey: .level)
+        case .setServiceTier(let tier):
+            try c.encode(tier, forKey: .tier)
         case .compact(let customInstructions):
             try c.encodeIfPresent(customInstructions, forKey: .customInstructions)
         case .setAutoCompaction(let enabled):

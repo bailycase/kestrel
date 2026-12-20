@@ -8,6 +8,8 @@ public struct ChatRequest: Sendable {
     public var tools: [ToolDefinition]
     /// Provider thinking setting: "off" disables it, a level enables it.
     public var thinkingLevel: String?
+    /// OpenAI's `service_tier` for this request. A provider sets it from its own `ServiceTierSetting`; callers leave it nil.
+    package var serviceTier: String?
 
     // Benchmark attribution only; never encoded into provider requests.
     package enum Purpose: Sendable {
