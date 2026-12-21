@@ -53,7 +53,11 @@ Start `harness-rpc --provider ID --model MODEL` per thread. Model IDs are opaque
 
 Kestrel uses [OpenAI's official open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source)
 and sends requests directly to the Responses API with server-side response
-storage disabled. Kestrel still runs shell and Codemode locally and keeps its
+storage disabled. ChatGPT threads reuse a secure WebSocket. If the upgrade fails
+before sending the request, Kestrel uses HTTP streaming instead. If a connection
+drops after sending starts, Kestrel reports the interruption rather than silently
+submitting the same turn twice. Each request still includes its full history.
+Kestrel still runs shell and Codemode locally and keeps its
 own sessions. Account tokens live in an owner-only file outside the repo, are
 renewed automatically, and aren't passed to tools or written to session logs.
 This version keeps one local ChatGPT account registration. Run

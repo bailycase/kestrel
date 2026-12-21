@@ -128,17 +128,6 @@ actor ResponsesWebSocket {
 
     // https://developers.openai.com/api/docs/guides/websocket-mode/
     // The create event is flat; stream and background are HTTP-only fields.
-    static func frame(_ data: Data) throws -> String {
-        guard var fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ProviderError.stream("invalid Responses request")
-        }
-        fields["type"] = "response.create"
-        fields["stream"] = nil
-        fields["background"] = nil
-        let encoded = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
-        return String(decoding: encoded, as: UTF8.self)
-    }
-
     /// False means no inference frame was attempted. Never fall back on a
     /// failed send, missing completion, cancellation, or an in-band API error.
     func exchange(_ http: URLRequest, body: Data, scripts: Set<String>,
@@ -146,7 +135,7 @@ actor ResponsesWebSocket {
         guard http.url?.absoluteString == "https://api.openai.com/v1/responses",
               let bearer = http.value(forHTTPHeaderField: "Authorization"),
               ContinuousClock.now >= retryAfter else { return false }
-        let frame = try Self.frame(body)
+        let frame = String(decoding: body, as: UTF8.self)
         try Task.checkCancellation()
         idle?.cancel()
         if authorization != bearer || socket?.isOpen == false { disconnect() }

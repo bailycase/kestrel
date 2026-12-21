@@ -97,9 +97,11 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
         return items
     }
 
-    func requestBody(_ request: ChatRequest) throws -> Data {
+    func requestBody(_ request: ChatRequest, socket: Bool = false) throws -> Data {
         var body: [String: JSONValue] = ["model": .string(request.model), "input": .array([]),
-                                         "store": .bool(false), "stream": .bool(true)]
+                                         "store": .bool(false)]
+        if socket { body["type"] = .string("response.create") }
+        else { body["stream"] = .bool(true) }
         if let tier = speed.wireValue { body["service_tier"] = .string(tier) }
         if let promptCacheKey { body["prompt_cache_key"] = .string(promptCacheKey) }
         if !request.tools.isEmpty {
@@ -196,8 +198,6 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
                     try Task.checkCancellation()
                     var http = URLRequest(url: Self.endpoint)
                     http.httpMethod = "POST"
-                    let body = try requestBody(request)
-                    http.httpBody = body
                     http.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                     http.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     http.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -206,11 +206,12 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
                         http.setValue(conversation, forHTTPHeaderField: "x-client-request-id")
                     }
                     let scripts = Set(request.tools.filter(\.acceptsRawScript).map(\.name))
-                    if let webSocket, try await webSocket.exchange(http, body: body, scripts: scripts, output: output) {
+                    if let webSocket, try await webSocket.exchange(http, body: requestBody(request, socket: true), scripts: scripts, output: output) {
                         output.finish()
                         return
                     }
                     try Task.checkCancellation()
+                    http.httpBody = try requestBody(request)
                     let (bytes, response) = try await session.bytes(for: http)
                     let bodyTask = bytes.task
                     defer { bodyTask.cancel() }
