@@ -226,13 +226,20 @@ enum SeedHistory {
         guard !fresh.isEmpty else { return 0 }
         fresh = answeringOrphans(fresh.map(sanitized))
         for message in fresh { transcript.append(message) }
-        let converted = fresh.flatMap(messages)
-        try session.append(converted)
-        let compacted = fresh.contains { $0["role"] as? String == "compactionSummary" }
-        if let context = object["context"] as? [[String: Any]], wasEmpty || compacted {
-            try session.checkpoint(withoutStrayResults(answeringOrphans(context.map(sanitized)).flatMap(messages)))
-        } else if compacted, let index = fresh.lastIndex(where: { $0["role"] as? String == "compactionSummary" }) {
-            try session.checkpoint(withoutStrayResults(fresh[index...].flatMap(messages)))
+        // What the model is given: the other harness's context when it says (rows only its own extensions show are not in
+        // it), else the conversation itself.
+        let context = (object["context"] as? [[String: Any]]).map { answeringOrphans($0.map(sanitized)) }
+        let newer = context.map { wasEmpty ? $0 : $0.filter { ($0["timestamp"] as? Double ?? 0) > newest } } ?? fresh
+        let compacted = newer.contains { $0["role"] as? String == "compactionSummary" }
+        if wasEmpty || compacted {
+            try session.append(fresh.flatMap(messages))
+            if let context {
+                try session.checkpoint(withoutStrayResults(context.flatMap(messages)))
+            } else if compacted, let index = fresh.lastIndex(where: { $0["role"] as? String == "compactionSummary" }) {
+                try session.checkpoint(withoutStrayResults(fresh[index...].flatMap(messages)))
+            }
+        } else {
+            try session.append(newer.flatMap(messages))
         }
         return fresh.count
     }
