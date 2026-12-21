@@ -1,10 +1,14 @@
+import AgentCore
 import Foundation
 
 /// One `--mcp` value, read: a command line split on spaces, a JSON array of words, or a JSON object that names a
 /// server, `{"name","command":[…],"env":{…},"cwd"}` (stdio) or `{"name","url","headers":{…}}` (Streamable HTTP), either
 /// with an optional `"tools":[…]` allow-list and `"timeout"` in seconds. A named Streamable HTTP server with `"auth":"host"`
 /// is one the host signs in to: Kestrel asks the host for each request's `Authorization` (`HostSignIns`) and holds no
-/// refresh token or sign-in of its own.
+/// refresh token or sign-in of its own. `"exclude":[…]` offers every tool but those. `"readOnly":{"writes":[…],"reason"}`
+/// keeps its write tools from running: each is offered, and a call is answered with `reason` (`{tool}` is the tool's name).
+/// A write is a tool whose name (`mcp__<name>__<tool>`, each character but letters, digits and `_` read as `_`) matches one
+/// of `writes` (`*` matches anything), or, with none given, any tool the server doesn't mark read-only (`readOnlyHint`).
 ///
 /// A named server's `url`, and its `env` and `headers` values, may hold `${NAME}`, or `${NAME:-fallback}`, which are expanded from this
 /// process's environment at launch, so a host can hand a secret over in the environment rather than on the command line.
@@ -29,6 +33,16 @@ struct MCPServerSpec: Equatable {
     var timeout: Double?
     /// The host signs it in (`"auth":"host"`).
     var hostSignIn = false
+    /// These of the server's tools are never offered.
+    var exclude: Set<String> = []
+    /// Its write tools may not run here.
+    var readOnly: ReadOnly?
+
+    struct ReadOnly: Equatable {
+        /// Patterns over a tool's full name; empty: every tool the server doesn't mark read-only.
+        var writes: [String]
+        var reason: String
+    }
 
     /// What a problem calls the server: its name, never its command or address, which may hold a token.
     static func label(_ raw: String) -> String {
@@ -63,6 +77,17 @@ struct MCPServerSpec: Equatable {
         if let tools = object["tools"] {
             guard let names = tools as? [String] else { throw Problem(description: "\"tools\" is a list of tool names") }
             spec.tools = Set(names)
+        }
+        if let excluded = object["exclude"] {
+            guard let names = excluded as? [String] else { throw Problem(description: "\"exclude\" is a list of tool names") }
+            spec.exclude = Set(names)
+        }
+        if let readOnly = object["readOnly"] {
+            guard let rule = readOnly as? [String: Any], let reason = rule["reason"] as? String, !reason.isEmpty,
+                  let writes = (rule["writes"] ?? [String]()) as? [String] else {
+                throw Problem(description: "\"readOnly\" is {\"writes\":[…],\"reason\":\"…\"}")
+            }
+            spec.readOnly = ReadOnly(writes: writes, reason: reason)
         }
         if let timeout = object["timeout"] {
             guard let seconds = timeout as? Double, seconds > 0 else { throw Problem(description: "\"timeout\" is a number of seconds") }
@@ -137,5 +162,27 @@ struct MCPServerSpec: Equatable {
     }
 
     /// Whether the model is offered a tool of this server's.
-    func offers(_ tool: String) -> Bool { tools?.contains(tool) ?? true }
+    func offers(_ tool: String) -> Bool { (tools?.contains(tool) ?? true) && !exclude.contains(tool) }
+
+    /// What the model is told instead of a call to `tool`, offered as `name`, when it may not run here.
+    func refusal(_ tool: MCPTool, as name: String) -> String? {
+        guard let readOnly else { return nil }
+        let sanitized = String(name.unicodeScalars.map { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "_") ? Character($0) : "_" })
+        let write = readOnly.writes.isEmpty ? !tool.readOnly : readOnly.writes.contains { Self.matches(sanitized, pattern: $0) }
+        return write ? readOnly.reason.replacingOccurrences(of: "{tool}", with: name) : nil
+    }
+
+    /// Whether `text` is `pattern`, where each `*` matches any run of characters.
+    static func matches(_ text: String, pattern: String) -> Bool {
+        let parts = pattern.split(separator: "*", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count > 1 else { return text == pattern }
+        guard text.hasPrefix(parts[0]), text.hasSuffix(parts[parts.count - 1]),
+              text.count >= parts[0].count + parts[parts.count - 1].count else { return false }
+        var rest = Substring(text.dropFirst(parts[0].count).dropLast(parts[parts.count - 1].count))
+        for part in parts.dropFirst().dropLast() where !part.isEmpty {
+            guard let found = rest.range(of: part) else { return false }
+            rest = rest[found.upperBound...]
+        }
+        return true
+    }
 }

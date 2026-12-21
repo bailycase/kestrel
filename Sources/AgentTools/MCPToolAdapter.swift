@@ -15,10 +15,13 @@ public struct MCPToolAdapter: Tool {
 
     private let client: any MCPToolCalling
     private let remoteName: String
+    /// Set when the host doesn't let this tool run here: what the model is told instead.
+    private let refusal: String?
 
-    public init(client: any MCPToolCalling, tool: MCPTool, name: String? = nil) {
+    public init(client: any MCPToolCalling, tool: MCPTool, name: String? = nil, refusal: String? = nil) {
         self.client = client
         self.remoteName = tool.name
+        self.refusal = refusal
         self.name = name ?? tool.name
         self.description = tool.description.isEmpty
             ? "An MCP tool named \(tool.name)."
@@ -27,6 +30,7 @@ public struct MCPToolAdapter: Tool {
     }
 
     public func call(arguments: JSONValue) async throws -> ToolOutput {
+        if let refusal { return .error(refusal) }
         do {
             let result = try await client.call(name: remoteName, arguments: arguments)
             return ToolOutput(content: result.text, images: result.images)

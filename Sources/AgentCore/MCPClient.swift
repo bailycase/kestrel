@@ -8,11 +8,21 @@ public struct MCPTool: Sendable, Equatable {
     public let name: String
     public let description: String
     public let inputSchema: JSONValue
+    /// The server marks it read-only (`annotations.readOnlyHint`).
+    public let readOnly: Bool
 
-    public init(name: String, description: String, inputSchema: JSONValue) {
+    public init(name: String, description: String, inputSchema: JSONValue, readOnly: Bool = false) {
         self.name = name
         self.description = description
         self.inputSchema = inputSchema
+        self.readOnly = readOnly
+    }
+
+    /// One entry of a `tools/list` result.
+    init?(listed entry: JSONValue) {
+        guard let name = entry["name"]?.stringValue else { return nil }
+        self.init(name: name, description: entry["description"]?.stringValue ?? "", inputSchema: entry["inputSchema"] ?? .object([:]),
+                  readOnly: entry["annotations"]?["readOnlyHint"]?.boolValue == true)
     }
 }
 
@@ -161,12 +171,7 @@ public final class MCPClient: @unchecked Sendable {
 
         var tools: [MCPTool] = []
         for entry in entries {
-            guard let name = entry["name"]?.stringValue else { continue }
-            tools.append(MCPTool(
-                name: name,
-                description: entry["description"]?.stringValue ?? "",
-                inputSchema: entry["inputSchema"] ?? .object([:])
-            ))
+            if let tool = MCPTool(listed: entry) { tools.append(tool) }
         }
         return tools
     }

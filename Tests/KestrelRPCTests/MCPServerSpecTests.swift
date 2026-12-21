@@ -1,3 +1,4 @@
+import AgentCore
 import Foundation
 import Testing
 @testable import KestrelRPC
@@ -61,6 +62,26 @@ struct MCPServerSpecTests {
         #expect(try !MCPServerSpec.parse(#"{"name":"acme","url":"https://example.org/mcp"}"#, cwd: cwd, environment: [:]).hostSignIn)
     }
 
+    /// Every tool but those `exclude` names is offered; in a read-only step every tool is offered and a write is refused.
+    @Test func anExcludedToolIsNotOfferedAndAWriteIsRefusedWhereTheServerIsReadOnly() throws {
+        let spec = try MCPServerSpec.parse(#"{"name":"files","command":["files-mcp"],"exclude":["delete"]}"#, cwd: cwd, environment: [:])
+        #expect(spec.offers("read") && !spec.offers("delete"))
+        #expect(spec.refusal(MCPTool(name: "write", description: "", inputSchema: .object([:])), as: "mcp__files__write") == nil)
+
+        let unnamed = try MCPServerSpec.parse(#"{"name":"tracker","command":["t"],"readOnly":{"reason":"{tool} writes; not in this step."}}"#, cwd: cwd, environment: [:])
+        let lookup = MCPTool(name: "lookup", description: "", inputSchema: .object([:]), readOnly: true)
+        let post = MCPTool(name: "post", description: "", inputSchema: .object([:]))
+        #expect(unnamed.refusal(lookup, as: "mcp__tracker__lookup") == nil, "a tool the server marks read-only runs")
+        #expect(unnamed.refusal(post, as: "mcp__tracker__post") == "mcp__tracker__post writes; not in this step.")
+
+        let named = try MCPServerSpec.parse(#"{"name":"tracker","command":["t"],"readOnly":{"writes":["mcp__tracker__create_*"],"reason":"no"}}"#, cwd: cwd, environment: [:])
+        #expect(named.refusal(MCPTool(name: "create-issue", description: "", inputSchema: .object([:]), readOnly: true), as: "mcp__tracker__create-issue") == "no",
+                "a named write is one whatever the server says, matched on its name with - read as _")
+        #expect(named.refusal(post, as: "mcp__tracker__post") == nil, "with writes named, only those are")
+        #expect(MCPServerSpec.matches("mcp__a__b_c", pattern: "mcp__a__*_c") && !MCPServerSpec.matches("mcp__a__b", pattern: "mcp__a__c*"))
+        #expect(MCPServerSpec.matches("mcp__a__x", pattern: "*") && MCPServerSpec.matches("mcp__a__b", pattern: "mcp__a__b"))
+    }
+
     @Test func aMalformedServerIsRefusedWithWhatIsWrong() {
         for (raw, problem) in [(#"{"name":"a b","command":["x"]}"#, "a name is letters, digits, - and _"),
                                (#"{"name":"a","url":"ftp://example.org"}"#, "the url is not an http or https address"),
@@ -69,7 +90,9 @@ struct MCPServerSpecTests {
                                (#"{"name":"a","command":["x"],"env":{"N":1}}"#, "\"env\" maps names to strings"),
                                (#"{"name":"a","command":["x"],"auth":"host"}"#, "\"auth\" is for a server with a url"),
                                (#"{"url":"https://example.org/mcp","auth":"host"}"#, "\"auth\" is \"host\", for a named server the host signs in to"),
-                               (#"{"name":"a","url":"https://example.org/mcp","auth":"oauth"}"#, "\"auth\" is \"host\", for a named server the host signs in to")] {
+                               (#"{"name":"a","url":"https://example.org/mcp","auth":"oauth"}"#, "\"auth\" is \"host\", for a named server the host signs in to"),
+                               (#"{"name":"a","command":["x"],"exclude":"drop"}"#, "\"exclude\" is a list of tool names"),
+                               (#"{"name":"a","command":["x"],"readOnly":{"writes":["x"]}}"#, "\"readOnly\" is {\"writes\":[…],\"reason\":\"…\"}")] {
             #expect(throws: MCPServerSpec.Problem(description: problem)) { try MCPServerSpec.parse(raw, cwd: cwd, environment: [:]) }
         }
     }

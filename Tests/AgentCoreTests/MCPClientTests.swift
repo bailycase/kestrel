@@ -77,6 +77,13 @@ struct MCPClientTests {
         #expect(fail.inputSchema["type"]?.stringValue == "object")
     }
 
+    @Test func aToolTheServerMarksReadOnlySaysSo() throws {
+        let listed = try #require(MCPTool(listed: .object(["name": .string("lookup"), "annotations": .object(["readOnlyHint": .bool(true)])])))
+        #expect(listed.readOnly && listed.inputSchema == .object([:]))
+        #expect(MCPTool(listed: .object(["name": .string("post"), "annotations": .object(["readOnlyHint": .bool(false)])]))?.readOnly == false)
+        #expect(MCPTool(listed: .object(["description": .string("no name")])) == nil)
+    }
+
     @Test func callToolReturnsTheEchoedText() async throws {
         let client = try makeClient()
         defer { client.close() }

@@ -215,7 +215,7 @@ final class HostSignIns: @unchecked Sendable {
             for tool in listed where remote.spec.offers(tool.name) {
                 let name = prefix + tool.name
                 if taken.contains(name) { skipped.append(name); continue }
-                adapters.append(MCPToolAdapter(client: remote.client, tool: tool, name: name))
+                adapters.append(MCPToolAdapter(client: remote.client, tool: tool, name: name, refusal: remote.spec.refusal(tool, as: name)))
             }
             thread.addTools(adapters)
             remote.finish(registered: true)

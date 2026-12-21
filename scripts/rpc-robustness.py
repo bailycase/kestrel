@@ -1652,6 +1652,83 @@ def check_host_signed_in_mcp_server(binary, directory, timeout):
         require(not any("at-" in a for a in args), "a token is on the command line")
 
 
+SCOPED_MCP_STUB = r"""
+import json, sys
+calls = open(sys.argv[1], "a")
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method, result = message.get("method"), None
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "tracker", "version": "1"}}
+    elif method == "tools/list":
+        schema = {"type": "object", "properties": {}}
+        result = {"tools": [{"name": "lookup", "inputSchema": schema, "annotations": {"readOnlyHint": True}},
+                            {"name": "post", "inputSchema": schema}, {"name": "delete", "inputSchema": schema}]}
+    elif method == "tools/call":
+        calls.write(message["params"]["name"] + "\n"); calls.flush()
+        result = {"content": [{"type": "text", "text": "ran " + message["params"]["name"]}]}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"""
+
+
+def check_mcp_exclude_and_read_only(binary, directory, timeout):
+    """`exclude` keeps a tool from the model; `readOnly` offers every tool but answers a write with the host's reason
+    without calling the server, while a tool the server marks read-only runs."""
+    seen = queue.Queue()
+    stub_path, calls_path = os.path.join(directory, "scoped_mcp_stub.py"), os.path.join(directory, "scoped_calls.txt")
+    with open(stub_path, "w") as handle:
+        handle.write(SCOPED_MCP_STUB)
+    open(calls_path, "w").close()
+
+    class Stub(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            messages = body["messages"]
+            seen.put((messages, [t["function"]["name"] for t in body.get("tools", [])]))
+            if messages[-1]["role"] == "tool":
+                delta, finish = {"content": "done"}, "stop"
+            else:
+                delta = {"tool_calls": [{"index": 0, "id": "read", "function": {"name": "mcp__tracker__lookup", "arguments": "{}"}},
+                                        {"index": 1, "id": "write", "function": {"name": "mcp__tracker__post", "arguments": "{}"}}]}
+                finish = "tool_calls"
+            data = f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}]})}\n\ndata: [DONE]\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as stub:
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{stub.server_port}"
+        python = sys.executable or shutil.which("python3")
+        spec = {"name": "tracker", "command": [python, stub_path, calls_path], "exclude": ["delete"],
+                "readOnly": {"writes": [], "reason": "{tool} changes things; not in this step."}}
+        server = Server(binary, directory, timeout, args=["--session-id", "mcp-scoped", "--api-key", "fixture", "--base-url", base,
+                                                          "--mcp", json.dumps(spec)])
+        try:
+            require(server.call({"type": "prompt", "message": "check the tracker"})["success"], "prompt refused")
+            _, offered = seen.get(timeout=timeout)
+            mcp = sorted(name for name in offered if name.startswith("mcp__"))
+            require(mcp == ["mcp__tracker__lookup", "mcp__tracker__post"], f"offered {mcp!r}")
+            messages, _ = seen.get(timeout=timeout)
+            results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+            require(results.get("read") == "ran lookup", f"the read-only tool answered {results.get('read')!r}")
+            require(results.get("write") == "mcp__tracker__post changes things; not in this step.", f"the write answered {results.get('write')!r}")
+            require(server.wait_settled(timeout, aborted=False), "the run did not settle")
+            with open(calls_path) as handle:
+                require(handle.read().split() == ["lookup"], "the refused write reached the server")
+        finally:
+            server.close()
+            stub.shutdown()
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", default=DEFAULT_BINARY, help=f"harness-rpc executable (default {DEFAULT_BINARY})")
@@ -1692,6 +1769,7 @@ def main(argv=None):
                  ("call a named MCP server over HTTP and carry its pictures", check_remote_mcp_server),
                  ("expand MCP placeholders from the environment and offer only allowed tools", check_mcp_placeholders),
                  ("sign in to a remote MCP server through the host, renewing an expired token", check_host_signed_in_mcp_server),
+                 ("hide an excluded MCP tool and refuse write tools where a server is read-only", check_mcp_exclude_and_read_only),
                  ("abort a silent model and send a new prompt", check_abort_stalled_provider),
                  ("do not replay or execute a partial model response", check_interrupted_stream),
                  ("do not dispatch tools from an unrecognized finish reason",

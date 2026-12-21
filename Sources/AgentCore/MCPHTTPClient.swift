@@ -77,8 +77,7 @@ public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
             let result = try await request(method: "tools/list", params: .object(cursor.map { ["cursor": .string($0)] } ?? [:]))
             guard case .array(let entries)? = result["tools"] else { throw MCPError.malformedMessage("tools/list result has no tools array") }
             for entry in entries {
-                guard let name = entry["name"]?.stringValue else { continue }
-                tools.append(MCPTool(name: name, description: entry["description"]?.stringValue ?? "", inputSchema: entry["inputSchema"] ?? .object([:])))
+                if let tool = MCPTool(listed: entry) { tools.append(tool) }
             }
             cursor = result["nextCursor"]?.stringValue
             if cursor?.isEmpty != false { break }

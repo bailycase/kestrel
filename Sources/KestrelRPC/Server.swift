@@ -1519,7 +1519,7 @@ public enum KestrelServer {
                         skipped.append(name)
                         continue
                     }
-                    tools.append(MCPToolAdapter(client: caller, tool: remote, name: name))
+                    tools.append(MCPToolAdapter(client: caller, tool: remote, name: name, refusal: spec.refusal(remote, as: name)))
                 }
                 let offered = remoteTools.filter { spec.offers($0.name) }.count
                 var report = "harness-rpc: mcp \(info.name) \(info.version): \(offered - skipped.count) tool(s)"
