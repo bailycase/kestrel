@@ -712,12 +712,29 @@ public enum AgentLoop {
                     }
                 }
                 let parallelLanes = byKey.count
+                var skip: String?
+                if phase.count == 1, let index = phase.first,
+                   resolved[index]?.tool is any GuardedCheckTool,
+                   let args = try? dispatched[index].parsedArguments(), let guardValue = args["after_success"] {
+                    if guardValue.boolValue == nil {
+                        skip = "after_success must be a boolean"
+                    } else if guardValue.boolValue == true {
+                        if index == 0 { skip = "no preceding tool in this response" }
+                        else if outputs[..<index].contains(where: { $0?.isError != false }) {
+                            skip = "a preceding tool failed or was denied"
+                        }
+                    }
+                }
+                let skipReason = skip
                 @Sendable func runCall(_ scheduled: ScheduledCall) async -> Completion {
                     let (index, arguments) = scheduled
                     let call = calls[index]
                     let result: (ToolOutput, RunStats.ToolOutcome.Status)
                     let duration: Duration?
-                    if Task.isCancelled || shouldStop() {
+                    if let skipReason {
+                        duration = nil
+                        result = (.error("Check not executed: \(skipReason)."), .skipped)
+                    } else if Task.isCancelled || shouldStop() {
                         result = (.error("Error: the run was stopped; the call was not executed."), .skipped)
                         duration = nil
                     } else {

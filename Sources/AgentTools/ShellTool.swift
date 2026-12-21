@@ -314,7 +314,7 @@ private final class CStringArray {
     }
 }
 
-public struct ShellTool: ToolBatchBarrier {
+public struct ShellTool: GuardedCheckTool {
     public let workspace: Workspace
     let shouldStop: @Sendable () -> Bool
 
@@ -358,6 +358,7 @@ public struct ShellTool: ToolBatchBarrier {
             "type": .string("object"),
             "properties": .object([
                 "command": .object(["type": .string("string"), "description": .string("Command line to run")]),
+                "after_success": ["type": .string("boolean"), "description": .string("Top-level only. True runs this check only if earlier calls in this response succeeded.")],
                 "timeout": .object(["type": .string("number"), "description": .string("Seconds before the command is killed (default 120)")]),
             ]),
             "required": .array([.string("command")]),
@@ -399,7 +400,7 @@ public enum DefaultTools {
         #if os(macOS)
         """
         You are a coding agent working in the current directory.
-        Work directly. For a small, well-defined task aim for one short tool call, then the answer. Combine related commands with standard shell utilities when safe. Use codemode for file work; if tools.shell is available there, include short checks in the same script. Otherwise you can send a script and an independent check in one turn.
+        Work directly. For a small, well-defined task aim for one short tool call, then the answer. Combine related commands with standard shell utilities when safe. Use codemode for file work; if tools.shell is available there, include short checks in the same script. Otherwise send the edit and its shell check together in one response, with after_success:true on the check. Throw on failed edits.
         Inspect relevant code before changing it. If a decision needs context, gather independent reads together first. Check unfamiliar helpers before use. Keep edits exact, stop on unexpected input, and diagnose failures instead of retrying blindly. Never skip requested verification. Report results concisely.
         """
         #else

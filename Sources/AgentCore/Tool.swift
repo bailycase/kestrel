@@ -193,6 +193,9 @@ extension ToolBatchBarrier {
 // can overlap each other, but not mutations in the same batch phase.
 package protocol ToolBatchWideRead: Tool {}
 
+/// Opt-in only: a guarded check must own its phase so earlier results are final.
+package protocol GuardedCheckTool: ToolBatchBarrier {}
+
 package protocol ScriptInputTool: Tool {}
 
 /// Augment only the run-local copy, after hidden tools have been removed.

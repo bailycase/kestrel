@@ -32,6 +32,27 @@ struct ToolAliasTests {
         return (message, asked.value, provider.requests)
     }
 
+    @Test(arguments: ["success", "denied", "failed", "missing", "invalid"])
+    func guardedCheckOnlyRunsAfterSuccess(_ mode: String) async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace.root) }
+        var calls = [ToolCall(id: "a", name: "shell", arguments: mode == "failed" ? #"{"command":"exit 1"}"# : #"{"command":"printf ready"}"#)]
+        if mode == "missing" { calls.removeAll() }
+        calls.append(ToolCall(id: "b", name: "shell", arguments: mode == "invalid" ? #"{"after_success":"true","command":"touch checked"}"# : #"{"after_success":true,"command":"touch checked"}"#))
+        let provider = ScriptedProvider([.turn(AssistantTurn(toolCalls: calls, finishReason: .toolCalls)), .turn(AssistantTurn(text: "done"))])
+        let authorized = Locked(false)
+        var config = AgentConfig(model: "m")
+        config.toolGate = ToolGate(decide: { call, _ in
+            if call.id == "b" { authorized.set(true) }
+            return mode == "denied" ? .deny("blocked") : .allow()
+        })
+        let (_, result) = await collect(AgentLoop.run(messages: [.user("go")], provider: provider, tools: coding(workspace), config: config))
+        let messages = try #require(result).newMessages.compactMap { if case .tool(let m) = $0 { m } else { nil as ToolMessage? } }
+        #expect(messages.last?.isError == (mode != "success"))
+        #expect(authorized.value == (mode == "success"))
+        #expect(FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent("checked").path) == (mode == "success"))
+    }
+
     @Test func scriptAndCheckInOneTurnReachTheGateInOrder() async throws {
         let workspace = try makeWorkspace()
         defer { try? FileManager.default.removeItem(at: workspace.root) }
