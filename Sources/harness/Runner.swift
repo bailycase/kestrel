@@ -336,7 +336,7 @@ private func attempt(
         case .toolOutput:
             // The CLI shows a call's output once, in its result line.
             break
-        case .userMessage:
+        case .userMessage, .contextMessage:
             break
         case .compactionStarted, .compactionFinished:
             break

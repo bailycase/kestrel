@@ -224,6 +224,9 @@ public enum AgentEvent: Sendable {
     case toolFinished(ToolMessage)
     /// A message the host steered in mid-run, delivered where the loop consumed it.
     case userMessage(Message)
+    /// Context the host added mid-run (`AgentThread.addContext`): a user message the model reads, appended after a tool
+    /// batch. It never keeps a run going on its own.
+    case contextMessage(Message)
     case compactionStarted
     case compactionFinished(tokensAfter: Int, context: [Message]?)
     case sessionWriteFailed(String)
@@ -259,11 +262,12 @@ public enum AgentLoop {
         tools: [any Tool] = [],
         config: AgentConfig,
         steering: SteeringSource? = nil,
+        context: SteeringSource? = nil,
         session: SessionStore? = nil,
         shouldStop: @escaping @Sendable () -> Bool = { false }
     ) -> AsyncStream<AgentEvent> {
         start(messages: messages, provider: provider, tools: tools, config: config,
-              steering: steering, session: session, shouldStop: shouldStop).events
+              steering: steering, context: context, session: session, shouldStop: shouldStop).events
     }
 
     package static func start(
@@ -272,6 +276,7 @@ public enum AgentLoop {
         tools: [any Tool],
         config: AgentConfig,
         steering: SteeringSource?,
+        context: SteeringSource? = nil,
         session: SessionStore?,
         shouldStop: @escaping @Sendable () -> Bool,
         initialRunProvider: (any ChatProvider)? = nil
@@ -286,7 +291,7 @@ public enum AgentLoop {
             }
             let result = await execute(
                 messages: messages, provider: provider, tools: tools, config: config,
-                steering: steering, shouldStop: shouldStop, initialRunProvider: initialRunProvider, emit: emit
+                steering: steering, context: context, shouldStop: shouldStop, initialRunProvider: initialRunProvider, emit: emit
             )
             emit(.finished(result))
             continuation.finish()
@@ -301,6 +306,7 @@ public enum AgentLoop {
         tools: [any Tool],
         config: AgentConfig,
         steering: SteeringSource?,
+        context: SteeringSource? = nil,
         shouldStop: @escaping @Sendable () -> Bool,
         initialRunProvider: (any ChatProvider)?,
         emit: @escaping @Sendable (AgentEvent) -> Void
@@ -731,6 +737,16 @@ public enum AgentLoop {
             if Task.isCancelled || shouldStop() {
                 failure = .cancelled
                 break
+            }
+            // Context joins after a tool batch, where the run goes on anyway; after a final answer it waits for the run to
+            // end (`AgentThread`), so it never asks for another turn.
+            if !calls.isEmpty, let context {
+                for text in context() {
+                    let message = Message.user(text)
+                    conversation.append(message)
+                    produced.append(message)
+                    emit(.contextMessage(message))
+                }
             }
             let steered = drainSteering()
             if turn.toolCalls.isEmpty {

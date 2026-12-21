@@ -239,7 +239,7 @@ public final class SessionStore: @unchecked Sendable {
 
     public func record(_ event: AgentEvent) throws {
         switch event {
-        case .userMessage(let message): try append([message])
+        case .userMessage(let message), .contextMessage(let message): try append([message])
         case .turn(let turn, _): try append([.assistant(turn)])
         case .toolFinished(let tool): try append([.tool(tool)])
         case .compactionFinished(_, let context): if let context { try checkpoint(context) }

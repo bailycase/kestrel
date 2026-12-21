@@ -170,7 +170,7 @@ struct Server {
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
-                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "contextMessages": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -200,6 +200,23 @@ struct Server {
                 return try? JSONDecoder().decode(JSONValue.self, from: data)
             }
             gate.respond(id: id ?? "", action: raw["action"] as? String ?? "deny", reason: raw["reason"] as? String, arguments: arguments)
+            return
+        case "context_message":
+            // Context the model reads from then on, without a turn: pi's `sendMessage` without `triggerTurn`. It is
+            // shown to the host as a custom message (hidden unless `display`) when it joins the conversation.
+            guard let text = raw["content"] as? String, !text.isEmpty else {
+                respond(id: id, command: "context_message", success: false, error: "content must be non-empty text")
+                return
+            }
+            let details = raw["details"].flatMap { value -> JSONValue? in
+                guard JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
+                return try? JSONDecoder().decode(JSONValue.self, from: data)
+            }
+            let context = ThreadContext(text: text, customType: raw["customType"] as? String ?? "context", details: details,
+                                        display: (raw["display"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false)
+            let now = thread.addContext(context)
+            if now { showContext(context) }
+            respond(id: id, command: "context_message", data: ["delivery": now ? "added" : "queued"])
             return
         case "set_instructions":
             // What the host adds to the system prompt, for the runs that start after this.
@@ -309,6 +326,7 @@ struct Server {
                     ])
                     transcript.append(Transcript.compactionSummary(outcome.summary, tokensBefore: outcome.tokensBefore, at: transcript.stamp()))
                     out.event(.compactionEnd(reason: "manual", result: result, aborted: false, willRetry: false, errorMessage: nil))
+                    for context in outcome.context { showContext(context) }
                     respond(
                         id: id, command: "compact",
                         data: [
@@ -507,6 +525,9 @@ struct Server {
                     transcript.append(user)
                     out.object(["type": "message_start", "message": user])
                     out.object(["type": "message_end", "message": user])
+                case .contextAdded(let context):
+                    closeTurn()
+                    showContext(context)
                 case .textDelta(let delta):
                     openMessage()
                     if open!.textIndex == nil {
@@ -610,6 +631,14 @@ struct Server {
                 }
             }
         }
+    }
+
+    /// Context that joined the conversation (`context_message`), saved and shown as the custom message it is.
+    private func showContext(_ context: ThreadContext) {
+        let message = Transcript.context(context, at: transcript.stamp())
+        transcript.append(message)
+        out.object(["type": "message_start", "message": message])
+        out.object(["type": "message_end", "message": message])
     }
 
     // MARK: - Payloads

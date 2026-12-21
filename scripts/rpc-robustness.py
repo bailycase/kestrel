@@ -648,6 +648,73 @@ def check_host_tool_blocks_and_cancel(binary, directory, timeout):
             stub.shutdown()
 
 
+def check_context_messages(binary, directory, timeout):
+    """Context a host adds without a turn (`context_message`): on an idle thread it is saved and shown as a hidden custom
+    message at once, and the next request carries it; during a run it joins after the tool batch, and one added after the
+    last tool call joins as the run ends without another request."""
+    seen = queue.Queue()
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+            seen.put(messages)
+            if messages[-1]["role"] == "user" and messages[-1]["content"] == "use the tool":
+                delta = {"tool_calls": [{"index": 0, "id": "call-host", "type": "function", "function": {"name": "host_wait", "arguments": "{}"}}]}
+                finish = "tool_calls"
+            else:
+                delta, finish = {"content": "noted"}, "stop"
+            body = f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}]})}\n\ndata: [DONE]\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def context(server, text):
+        return server.call({"type": "context_message", "content": text, "customType": "shepherd-peer-report",
+                            "details": {"shepherdPeerDeliveryID": 7}})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as stub:
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        server = Server(binary, directory, timeout, args=["--session-id", "context-wire", "--api-key", "fixture",
+                        "--base-url", f"http://127.0.0.1:{stub.server_port}"])
+        try:
+            require(server.call({"type": "get_capabilities"})["data"].get("contextMessages") is True, "capabilities do not say so")
+            reject(server.call({"type": "context_message", "content": ""}), "empty context")
+            answer = context(server, "report one")
+            require(answer["success"] and answer["data"] == {"delivery": "added"}, f"idle context: {answer!r}")
+            ended = wait_event(server, lambda row: row.get("type") == "message_end")["message"]
+            require(ended["role"] == "custom" and ended["customType"] == "shepherd-peer-report" and ended["display"] is False
+                    and ended["content"] == "report one" and ended["details"] == {"shepherdPeerDeliveryID": 7}, f"shown as {ended!r}")
+            require(seen.empty(), "context started a turn")
+            saved = server.call({"type": "get_messages"})["data"]["messages"]
+            require([m["role"] for m in saved] == ["custom"], f"saved {saved!r}")
+
+            tools = [{"name": "host_wait", "description": "Waits for the host", "parameters": {"type": "object"}}]
+            require(server.call({"type": "register_tools", "tools": tools})["success"], "tools not registered")
+            require(server.call({"type": "prompt", "message": "use the tool"})["success"], "prompt refused")
+            first = seen.get(timeout=timeout)
+            require([m.get("content") for m in first if m["role"] == "user"] == ["report one", "use the tool"], f"first request {first!r}")
+            call = wait_event(server, lambda row: row.get("type") == "tool_request")
+            answer = context(server, "report two")
+            require(answer["data"] == {"delivery": "queued"}, f"mid-run context: {answer!r}")
+            server.send_raw(json.dumps({"type": "tool_response", "id": call["id"], "content": "waited"}))
+            second = seen.get(timeout=timeout)
+            require(second[-2]["role"] == "tool" and second[-1] == {"role": "user", "content": "report two"}, f"second request {second[-2:]!r}")
+            ended = wait_event(server, lambda row: row.get("type") == "message_end" and row["message"]["role"] == "custom")["message"]
+            require(ended["content"] == "report two", f"shown as {ended!r}")
+            require(server.wait_settled(timeout, aborted=False), "the run did not settle")
+            require(seen.empty(), "context asked for another turn")
+            roles = [m["role"] for m in server.call({"type": "get_messages"})["data"]["messages"]]
+            require(roles == ["custom", "user", "assistant", "toolResult", "custom", "assistant"], f"transcript {roles!r}")
+        finally:
+            server.close()
+            stub.shutdown()
+
+
 def check_session_recovery(binary, directory, timeout):
     def call(index, name):
         return {"index": index, "id": name, "type": "function",
@@ -1389,6 +1456,7 @@ def main(argv=None):
                  ("give shell tools EOF without closing RPC input", check_shell_has_private_input),
                  ("forward host progress and replies; expire unanswered callbacks", check_host_tool_callbacks),
                  ("carry a host tool's pictures and tell the host when its call is aborted", check_host_tool_blocks_and_cancel),
+                 ("add host context without a turn, now or after the run's tool batch", check_context_messages),
                  ("native session restart after an interrupted tool batch", check_session_recovery),
                  ("apply host instructions, slash commands and the tool gate", check_host_gate_instructions_and_commands),
                  ("call a named MCP server over HTTP and carry its pictures", check_remote_mcp_server),

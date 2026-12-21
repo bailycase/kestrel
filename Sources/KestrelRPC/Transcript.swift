@@ -155,6 +155,14 @@ final class Transcript: @unchecked Sendable {
         return message
     }
 
+    /// Context a host added (`context_message`), as pi saves a custom message: hidden from the thread unless `display`.
+    static func context(_ context: ThreadContext, at time: Double) -> [String: Any] {
+        var message: [String: Any] = ["role": "custom", "customType": context.customType, "content": context.text,
+                                      "display": context.display, "timestamp": time]
+        if let details = context.details { message["details"] = jsonObject(details) }
+        return message
+    }
+
     /// Where a compaction replaced the model's older context with `summary`. The messages before it stay in the transcript.
     static func compactionSummary(_ summary: String, tokensBefore: Int, at time: Double) -> [String: Any] {
         ["role": "compactionSummary", "summary": summary, "tokensBefore": tokensBefore, "timestamp": time]

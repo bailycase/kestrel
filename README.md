@@ -288,7 +288,7 @@ Flags: `--session-dir`, `--session-id`, `--cwd`, `--model`, `--thinking`,
 Commands: `prompt`, `abort`, `steer`, `follow_up`, `clear_queue`, `get_state`,
 `get_messages`, `get_session_stats`, `get_available_thinking_levels`,
 `get_available_models`, `set_model`, `set_thinking_level`, `set_auto_compaction`,
-`compact`, `get_commands`, `register_tools`, `tool_response`, `tool_output`,
+`compact`, `get_commands`, `register_tools`, `tool_response`, `tool_output`, `context_message`,
 `get_capabilities`, `fork_session`.
 
 Use `--session-dir DIR --session-id ID` to persist or reopen a native journal.
@@ -308,6 +308,7 @@ By default host tools cannot be called from scripts. To expose one, register it 
 A host can also shape a run without owning the loop:
 
 - `set_instructions` with `text` adds the host's instructions to the system prompt of the runs that start after it.
+- `context_message` with `content` (and optionally `customType`, `details`, `display`) adds context the model reads from then on without starting a turn, as pi's `sendMessage` without `triggerTurn` does: on an idle thread it joins now (`{"delivery":"added"}`); during a run it joins after the next tool batch, or as the run ends (`"queued"`), and never asks for another model request. It is saved and shown to the host as a `custom` message (`message_start`/`message_end`, and in `get_messages`), hidden unless `display`.
 - `--prompts <dir>` (repeatable) makes each `*.md` file a slash command: `/name args` is replaced by the file's body, with `$1`…`$9`, `$@` and `$ARGUMENTS` filled in. `--skills <dir>` is repeatable too, and `/skill:<name>` loads a skill. `get_commands` lists both.
 - `set_tool_gate` with `enabled` (and optionally `tools`, a list of names) makes the engine ask before a tool call runs. It writes `{"type":"tool_gate_request","id","toolCallId","toolName","arguments"}` and waits for `{"type":"tool_gate_response","id","action":"allow"|"deny","reason","arguments"}`. `allow` may carry replacement arguments; `deny` gives the model the reason as the call's result. No answer within the host tool timeout denies the call.
 
