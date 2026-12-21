@@ -69,6 +69,33 @@ struct RPCWireTests {
         #expect(try jsonObject(RPCCommand.prompt(message: "Look"))["images"] == nil)
     }
 
+    @Test func toolResponseKeepsPlainTextAStringAndCarriesPicturesAsBlocks() throws {
+        let plain = try jsonObject(RPCCommand.toolResponse(id: "hosttool_1", content: "done", isError: false))
+        #expect(plain["content"] as? String == "done", "a response with no pictures reads as hosts before blocks wrote it")
+
+        let image = RPCImagePayload(data: "iVBORw0KGgo=", mimeType: "image/png")
+        let command = RPCCommand.toolResponse(id: "hosttool_2", content: "the window", isError: false, images: [image])
+        let blocks = try #require(try jsonObject(command)["content"] as? [[String: Any]])
+        #expect(blocks.map { $0["type"] as? String } == ["text", "image"])
+        #expect(blocks[0]["text"] as? String == "the window")
+        #expect(blocks[1]["data"] as? String == "iVBORw0KGgo=" && blocks[1]["mimeType"] as? String == "image/png")
+        #expect(try roundTrip(command) == command)
+        #expect(try roundTrip(RPCCommand.toolResponse(id: "x", content: "a", isError: true)) == .toolResponse(id: "x", content: "a", isError: true))
+    }
+
+    @Test func toolResponseBlocksJoinTheirTextAndSkipWhatTheyCannotRead() throws {
+        let line = #"{"type":"tool_response","id":"h","isError":false,"content":[{"type":"text","text":"one"},{"type":"audio","data":"x"},"#
+            + #"{"type":"image","data":"AAAA","mimeType":"image/jpeg"},{"type":"image","data":""},{"type":"text","text":"two"}]}"#
+        let command = try JSONDecoder().decode(RPCCommand.self, from: Data(line.utf8))
+        #expect(command == .toolResponse(id: "h", content: "one\ntwo", isError: false,
+                                         images: [RPCImagePayload(data: "AAAA", mimeType: "image/jpeg")]))
+        // Only a picture: no empty text block ahead of it.
+        let picture = RPCToolResponseContent(text: "", images: [RPCImagePayload(data: "AAAA", mimeType: "image/png")])
+        #expect(RPCToolResponseContent(picture.blocks) == picture)
+        guard case .array(let only) = picture.blocks else { Issue.record("blocks are a list"); return }
+        #expect(only.count == 1)
+    }
+
     @Test func getMessagesIsJustItsType() throws {
         let object = try jsonObject(RPCCommand.getMessages)
         #expect(object["type"] as? String == "get_messages")

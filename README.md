@@ -318,9 +318,16 @@ A tool can return pictures beside its text (an MCP `image` block, such as a scre
 A host can serve its own tools. `register_tools` takes definitions of
 `{"name", "description", "parameters"}`. When the model calls one, the engine
 writes `{"type":"tool_request","id","toolName","arguments"}` and waits for the
-host's `{"type":"tool_response","id","content","isError"}` before continuing. No
-answer times out after two minutes, and a closed stdin fails whatever is still
-waiting. While a tool runs the host may publish
+host's `{"type":"tool_response","id","content","isError"}` before continuing.
+`content` is a string, or MCP-style blocks (`{"type":"text","text"}` and
+`{"type":"image","data","mimeType"}`), so a host tool can return a screenshot as an
+MCP server does. Tools can be registered before the first prompt. No answer times
+out after two minutes (`--host-tool-timeout <seconds>`), and a closed stdin fails
+whatever is still waiting. A call that stops waiting without the host's answer
+(an `abort`, a cancelled run, a timeout) is announced as
+`{"type":"tool_cancel","id","reason"}` (`aborted`, `cancelled` or `timeout`) so the
+host can stop the work; a late `tool_response` to it is acknowledged and dropped.
+`get_capabilities` says `hostToolBlocks` and `hostToolCancel`. While a tool runs the host may publish
 `{"type":"tool_output","id","chunk"}`, which reaches the host as
 `tool_execution_update`, the same event a local tool's output uses. `scripts/rpc-host-tools.py` drives that path against a live model, and
 `scripts/rpc-lifecycle.py` covers aborting mid-call, dropping the connection while

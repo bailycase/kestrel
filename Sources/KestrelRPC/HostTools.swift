@@ -4,6 +4,10 @@ import AgentCore
 
 /// The host's answer path for tools it registered over the wire. Each call
 /// parks a continuation under an id and the host resumes it with `tool_response`.
+/// A call that ends without the host's answer (the run was aborted, the call's
+/// task was cancelled, or it timed out) tells the host with
+/// `{"type":"tool_cancel","id","reason"}`, so it can stop the work; a late
+/// answer to it is acknowledged and dropped.
 final class HostToolBridge: @unchecked Sendable {
     private struct Pending {
         let continuation: CheckedContinuation<ToolOutput, Never>
@@ -38,7 +42,8 @@ final class HostToolBridge: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.withLock { pending[id] = Pending(continuation: continuation, output: onOutput) }
-                if Task.isCancelled { cancel(id); return }
+                // Never sent: the host has nothing to stop.
+                if Task.isCancelled { cancel(id, notify: false); return }
                 send(event)
                 lock.withLock {
                     // A fast host may reply while the request is being written.
@@ -48,12 +53,18 @@ final class HostToolBridge: @unchecked Sendable {
                     if deadline < nextDeadline { schedule(deadline) }
                 }
             }
-        } onCancel: { self.cancel(id) }
+        } onCancel: { self.cancel(id, notify: true) }
     }
 
-    private func cancel(_ id: String) {
-        let request = lock.withLock { pending.removeValue(forKey: id) }
-        request?.continuation.resume(returning: .error("cancelled"))
+    private func cancel(_ id: String, notify: Bool) {
+        guard let request = lock.withLock({ pending.removeValue(forKey: id) }) else { return }
+        if notify { send(Self.cancelNotice(id, reason: "cancelled")) }
+        request.continuation.resume(returning: .error("cancelled"))
+    }
+
+    /// What tells the host a call it was asked for no longer waits for its answer.
+    static func cancelNotice(_ id: String, reason: String) -> [String: Any] {
+        ["type": "tool_cancel", "id": id, "reason": reason]
     }
 
     /// A host can publish output while its tool runs; it reaches the wire as
@@ -63,18 +74,23 @@ final class HostToolBridge: @unchecked Sendable {
         output?(text)
     }
 
-    func resume(id: String, content: String, isError: Bool) {
+    func resume(id: String, content: String, isError: Bool, images: [ImageAttachment] = []) {
         // Leave the shared wake armed. It holds no reference to this reply.
         let request = lock.withLock { pending.removeValue(forKey: id) }
-        request?.continuation.resume(returning: isError ? .error(content) : .text(content))
+        request?.continuation.resume(returning: ToolOutput(content: content, isError: isError, images: images))
     }
 
-    func failAll(_ message: String) {
+    /// Ends every waiting call with `message`. `notify` is the reason the host is told for each (`tool_cancel`); nil
+    /// tells it nothing, as when it has gone.
+    func failAll(_ message: String, notify reason: String? = nil) {
         let waiting = lock.withLock {
             let waiting = pending
             pending.removeAll()
             schedule(.distantFuture)
             return waiting
+        }
+        if let reason {
+            for id in waiting.keys.sorted() { send(Self.cancelNotice(id, reason: reason)) }
         }
         for request in waiting.values { request.continuation.resume(returning: .error(message)) }
     }
@@ -83,7 +99,7 @@ final class HostToolBridge: @unchecked Sendable {
     // already queued when a reply arrives can only finish still-expired calls.
     private func expire() {
         let expired = lock.withLock {
-            guard nextDeadline != .distantFuture else { return [Pending]() }
+            guard nextDeadline != .distantFuture else { return [(String, Pending)]() }
             // A timer event may arrive early or already be queued. Re-arm
             // even if the earliest pending deadline hasn't changed.
             nextDeadline = .distantFuture
@@ -91,11 +107,12 @@ final class HostToolBridge: @unchecked Sendable {
             let ids = pending.compactMap { id, request in
                 request.deadline.map { $0 <= now } == true ? id : nil
             }
-            let completed = ids.compactMap { pending.removeValue(forKey: $0) }
+            let completed = ids.compactMap { id in pending.removeValue(forKey: id).map { (id, $0) } }
             reschedule()
             return completed
         }
-        for request in expired {
+        for (id, _) in expired { send(Self.cancelNotice(id, reason: "timeout")) }
+        for (_, request) in expired {
             request.continuation.resume(returning: .error("the host did not answer the tool call"))
         }
     }
@@ -149,4 +166,26 @@ func jsonObject(_ value: JSONValue) -> Any {
     case .array(let items): return items.map(jsonObject)
     case .object(let fields): return fields.mapValues(jsonObject)
     }
+}
+
+/// A `tool_response`'s `content` as JSONSerialization read it: a string, or MCP-style blocks
+/// (`RPCToolResponseContent`). Anything else is empty text.
+func toolResponseContent(_ content: Any?) -> RPCToolResponseContent {
+    if let text = content as? String { return RPCToolResponseContent(text: text) }
+    guard let blocks = content as? [Any] else { return RPCToolResponseContent(text: "") }
+    var texts: [String] = []
+    var images: [RPCImagePayload] = []
+    for case let block as [String: Any] in blocks {
+        switch block["type"] as? String {
+        case "text":
+            if let text = block["text"] as? String { texts.append(text) }
+        case "image":
+            if let data = block["data"] as? String, let mimeType = block["mimeType"] as? String, !data.isEmpty, !mimeType.isEmpty {
+                images.append(RPCImagePayload(data: data, mimeType: mimeType))
+            }
+        default:
+            continue
+        }
+    }
+    return RPCToolResponseContent(text: texts.joined(separator: "\n"), images: images)
 }

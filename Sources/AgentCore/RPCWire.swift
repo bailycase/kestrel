@@ -65,8 +65,9 @@ public enum RPCCommand: Sendable, Hashable, Codable {
     /// Tools the host serves. The engine calls back with `tool_request` events
     /// and waits for `tool_response`.
     case registerTools(tools: [RPCHostTool])
-    /// The host's answer to one `tool_request`.
-    case toolResponse(id: String, content: String, isError: Bool)
+    /// The host's answer to one `tool_request`: its text, and the pictures it returned beside it. On the wire `content`
+    /// is a string, or a list of MCP-style blocks (`{"type":"text","text"}`, `{"type":"image","data","mimeType"}`).
+    case toolResponse(id: String, content: String, isError: Bool, images: [RPCImagePayload] = [])
     /// Output the host publishes while a registered tool is still running.
     case toolChunk(id: String, chunk: String)
     /// A method this build does not model. Encodes back as just `{"type": ...}`.
@@ -150,10 +151,13 @@ public enum RPCCommand: Sendable, Hashable, Codable {
                 chunk: (try? c.decode(String.self, forKey: .chunk)) ?? ""
             )
         case "tool_response":
+            let blocks = (try? c.decode(JSONValue.self, forKey: .content)) ?? .string("")
+            let content = RPCToolResponseContent(blocks)
             self = .toolResponse(
                 id: (try? c.decode(String.self, forKey: .id)) ?? "",
-                content: (try? c.decode(String.self, forKey: .content)) ?? "",
-                isError: (try? c.decode(Bool.self, forKey: .isError)) ?? false
+                content: content.text,
+                isError: (try? c.decode(Bool.self, forKey: .isError)) ?? false,
+                images: content.images
             )
         default:
             self = .unknown(type: type)
@@ -181,9 +185,14 @@ public enum RPCCommand: Sendable, Hashable, Codable {
             try c.encode(enabled, forKey: .enabled)
         case .registerTools(let tools):
             try c.encode(tools, forKey: .tools)
-        case .toolResponse(let responseID, let responseContent, let responseError):
+        case .toolResponse(let responseID, let responseContent, let responseError, let images):
             try c.encode(responseID, forKey: .id)
-            try c.encode(responseContent, forKey: .content)
+            // Plain text stays a string, so hosts and engines from before blocks read it as they did.
+            if images.isEmpty {
+                try c.encode(responseContent, forKey: .content)
+            } else {
+                try c.encode(RPCToolResponseContent(text: responseContent, images: images).blocks, forKey: .content)
+            }
             try c.encode(responseError, forKey: .isError)
         case .toolChunk(let chunkID, let chunkText):
             try c.encode(chunkID, forKey: .id)
@@ -192,6 +201,46 @@ public enum RPCCommand: Sendable, Hashable, Codable {
              .getAvailableThinkingLevels, .getCommands, .unknown:
             break
         }
+    }
+}
+
+/// What a host's `tool_response` carries: a string, or MCP-style content blocks. Text blocks join with newlines, as an
+/// MCP server's do; image blocks become pictures beside the text; any other block is skipped.
+public struct RPCToolResponseContent: Sendable, Hashable {
+    public var text: String
+    public var images: [RPCImagePayload]
+
+    public init(text: String, images: [RPCImagePayload] = []) {
+        self.text = text
+        self.images = images
+    }
+
+    public init(_ content: JSONValue) {
+        switch content {
+        case .string(let text):
+            self.init(text: text)
+        case .array(let blocks):
+            var texts: [String] = []
+            var images: [RPCImagePayload] = []
+            for block in blocks {
+                guard case .object(let fields) = block, case .string(let type)? = fields["type"] else { continue }
+                if type == "text", case .string(let text)? = fields["text"] {
+                    texts.append(text)
+                } else if type == "image", case .string(let data)? = fields["data"], case .string(let mimeType)? = fields["mimeType"],
+                          !data.isEmpty, !mimeType.isEmpty {
+                    images.append(RPCImagePayload(data: data, mimeType: mimeType))
+                }
+            }
+            self.init(text: texts.joined(separator: "\n"), images: images)
+        default:
+            self.init(text: "")
+        }
+    }
+
+    /// As blocks: the text (when there is any) and then each picture.
+    public var blocks: JSONValue {
+        .array((text.isEmpty && !images.isEmpty ? [] : [.object(["type": .string("text"), "text": .string(text)])])
+            + images.map { .object(["type": .string("image"), "data": .string($0.data), "mimeType": .string($0.mimeType)]) })
     }
 }
 

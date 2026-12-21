@@ -570,6 +570,84 @@ def check_host_tool_callbacks(binary, directory, timeout):
             stub.shutdown()
 
 
+def check_host_tool_blocks_and_cancel(binary, directory, timeout):
+    """Host tools registered before the first prompt: an answer in blocks carries its picture to the model and the
+    host, and an abort while a call waits tells the host to stop it (`tool_cancel`); its late answer changes nothing."""
+    seen = queue.Queue()
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            messages = body["messages"]
+            seen.put((messages, [t["function"]["name"] for t in body.get("tools", [])]))
+            if messages[-1]["role"] in ("tool", "user") and any(m["role"] == "tool" for m in messages[-3:]):
+                delta, finish = {"content": "seen"}, "stop"
+            else:
+                name = "host_picture" if messages[-1]["content"] == "picture" else "host_slow"
+                delta = {"tool_calls": [{"index": 0, "id": "call-" + name, "type": "function",
+                                         "function": {"name": name, "arguments": "{}"}}]}
+                finish = "tool_calls"
+            frame = json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]})
+            body = f"data: {frame}\n\ndata: [DONE]\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as stub:
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        server = Server(binary, directory, timeout, args=["--session-id", "host-blocks", "--api-key", "fixture",
+                        "--base-url", f"http://127.0.0.1:{stub.server_port}"])
+        try:
+            capabilities = server.call({"type": "get_capabilities"})["data"]
+            require(capabilities.get("hostToolBlocks") is True and capabilities.get("hostToolCancel") is True,
+                    f"capabilities do not say so: {capabilities!r}")
+            tools = [{"name": name, "description": "Fixture hosted outside the process", "parameters": {"type": "object"}}
+                     for name in ("host_picture", "host_slow")]
+            require(server.call({"type": "register_tools", "tools": tools})["success"], "tools not registered before the first prompt")
+
+            require(server.call({"type": "prompt", "message": "picture"})["success"], "prompt refused")
+            _, offered = seen.get(timeout=timeout)
+            require({"host_picture", "host_slow"} <= set(offered), f"the host tools were not offered: {offered!r}")
+            call = wait_event(server, lambda row: row.get("type") == "tool_request")
+            require(call["toolName"] == "host_picture", f"incorrect callback {call!r}")
+            content = [{"type": "text", "text": "the window"}, {"type": "image", "data": "aGk=", "mimeType": "image/png"}]
+            server.send_raw(json.dumps({"type": "tool_response", "id": call["id"], "content": content, "isError": False}))
+            require(server.wait_responses([call["id"]])[call["id"]]["success"], "callback refused")
+            end = wait_event(server, lambda row: row.get("type") == "tool_execution_end")
+            shown = end["result"]["content"]
+            require([block["type"] for block in shown] == ["text", "image"] and shown[0]["text"] == "the window",
+                    f"the host was shown {shown!r}")
+            messages, _ = seen.get(timeout=timeout)
+            result = [m for m in messages if m["role"] == "tool"][-1]
+            require(result["content"] == "the window", f"the tool answered {result['content']!r}")
+            pictures = [m for m in messages if m["role"] == "user" and isinstance(m["content"], list)]
+            require(pictures and pictures[-1]["content"][-1]["image_url"]["url"] == "data:image/png;base64,aGk=",
+                    "the tool's picture did not reach the model")
+            require(server.wait_settled(timeout, aborted=False), "the run did not settle")
+
+            require(server.call({"type": "prompt", "message": "slow"})["success"], "prompt refused")
+            seen.get(timeout=timeout)
+            call = wait_event(server, lambda row: row.get("type") == "tool_request")
+            require(call["toolName"] == "host_slow", f"incorrect callback {call!r}")
+            require(server.call({"type": "abort"})["success"], "could not abort the waiting call")
+            cancel = wait_event(server, lambda row: row.get("type") == "tool_cancel")
+            # The run's own cancellation may reach the call before the abort's sweep does; either tells the host.
+            require(cancel.get("id") == call["id"] and cancel.get("reason") in ("aborted", "cancelled"), f"incorrect cancel {cancel!r}")
+            require(server.wait_settled(timeout, aborted=True), "the aborted call did not settle")
+            before = server.call({"type": "get_messages"})["data"]["messages"]
+            server.send_raw(json.dumps({"type": "tool_response", "id": call["id"], "content": [{"type": "text", "text": "late"}]}))
+            require(server.wait_responses([call["id"]])[call["id"]]["success"], "late answer acknowledgement changed")
+            require(server.call({"type": "get_messages"})["data"]["messages"] == before, "the late answer changed the conversation")
+        finally:
+            server.close()
+            stub.shutdown()
+
+
 def check_session_recovery(binary, directory, timeout):
     def call(index, name):
         return {"index": index, "id": name, "type": "function",
@@ -1310,6 +1388,7 @@ def main(argv=None):
                  ("return current arguments in all tool events when IDs repeat", check_live_tool_arguments),
                  ("give shell tools EOF without closing RPC input", check_shell_has_private_input),
                  ("forward host progress and replies; expire unanswered callbacks", check_host_tool_callbacks),
+                 ("carry a host tool's pictures and tell the host when its call is aborted", check_host_tool_blocks_and_cancel),
                  ("native session restart after an interrupted tool batch", check_session_recovery),
                  ("apply host instructions, slash commands and the tool gate", check_host_gate_instructions_and_commands),
                  ("call a named MCP server over HTTP and carry its pictures", check_remote_mcp_server),

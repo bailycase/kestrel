@@ -170,7 +170,7 @@ struct Server {
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
-                "hostTools": allowHostTools, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -212,7 +212,8 @@ struct Server {
             let flag = raw["isError"] as? NSNumber
             // NSNumber also represents JSON numbers. Only a Boolean sets this flag.
             let isError = flag.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
-            command = .toolResponse(id: id ?? "", content: raw["content"] as? String ?? "", isError: isError)
+            let content = toolResponseContent(raw["content"])
+            command = .toolResponse(id: id ?? "", content: content.text, isError: isError, images: content.images)
         case "tool_output":
             command = .toolChunk(id: id ?? "", chunk: raw["chunk"] as? String ?? "")
         default:
@@ -260,7 +261,7 @@ struct Server {
             thread.abort()
             // A host tool may still be waiting for its answer; release it so the
             // run can settle instead of sitting until the timeout.
-            bridge.failAll("the run was aborted")
+            bridge.failAll("the run was aborted", notify: "aborted")
             gate.failAll("the run was aborted")
             respond(id: id, command: "abort")
         case .getState:
@@ -401,8 +402,9 @@ struct Server {
             }
             thread.addTools(hostTools, replacing: worker?.includingHostTools(approved.map { $0.1 }))
             respond(id: id, command: "register_tools", data: ["registered": hostTools.count])
-        case .toolResponse(let responseID, let content, let isError):
-            bridge.resume(id: responseID, content: content, isError: isError)
+        case .toolResponse(let responseID, let content, let isError, let images):
+            bridge.resume(id: responseID, content: content, isError: isError,
+                          images: images.map { ImageAttachment(data: $0.data, mimeType: $0.mimeType) })
             respond(id: id, command: "tool_response")
         case .toolChunk(let chunkID, let text):
             bridge.chunk(id: chunkID, text: text)
