@@ -3,7 +3,7 @@ import AgentCore
 import Darwin
 import Foundation
 
-public struct CodemodeTool: Tool, ScriptInputTool {
+public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
     private var tools: [String: any Tool]
 
     package func includingHostTools(_ approved: [any Tool]) -> Self {
@@ -24,7 +24,8 @@ public struct CodemodeTool: Tool, ScriptInputTool {
     }
 
     public let name = "codemode"
-    public let requiresExclusiveTurn = true
+    // Scripts can touch multiple paths. A barrier permits a following check in the same
+    // response while keeping every other tool outside the script’s execution window.
 
     /// pi's file tools, which Kestrel offers only inside scripts: `read`, `edit` and `write` as they are (`EditTool` takes
     /// pi's field names), and `grep` as `search`.
@@ -47,9 +48,9 @@ public struct CodemodeTool: Tool, ScriptInputTool {
             "read_output": "read_output({call_id, offset?, limit?}) — page spilled output by 1-based line",
         ]
         return """
-        Use this tool for file work. Run an async JavaScript function body; call codemode alone in the turn.
+        Run an async JavaScript function body for file work. Top-level scripts and shell calls run in the order sent.
         Use await for dependencies and Promise.all or Promise.allSettled for independent reads.
-        Combine related calls when you can decide the next step from the result in JavaScript.
+        Combine reads, checks and exact edits in one script when possible. Throw on unexpected input before writing.
         Calls return text or reject on errors. Use text(value), console.log, or return to show only what matters.
         No direct filesystem, shell, network, or timers. Use shell separately for builds and tests.
         """ + "\n" + tools.keys.sorted().compactMap { name in signatures[name].map { "tools." + $0 } ?? "tools.\(name)(args) — see registered \(name) tool" }.joined(separator: "\n")
