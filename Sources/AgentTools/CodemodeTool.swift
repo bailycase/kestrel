@@ -78,14 +78,14 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
     }
 
     private struct Start: Encodable { let script: String; let names: [String] }
+    struct Call: Decodable { let id: Int; let name: String; let arguments: String }
     private struct Frame: Decodable {
-        struct Call: Decodable { let id: Int; let name: String; let arguments: String }
         let done: Bool
         let error: String?
         let output: String
         let calls: [Call]
     }
-    private struct Reply: Encodable { let id: Int; let error: Bool; let content: String }
+    struct Reply: Encodable { let id: Int; let error: Bool; let content: String }
 
     private func run(_ script: String, timeout: Int64, gate: ToolGate? = nil, parent: String? = nil) async throws -> ToolOutput {
         let clock = ContinuousClock()
@@ -204,26 +204,7 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
                 throw ToolError.failed("invalid codemode tool batch")
             }
             callCount += frame.calls.count
-            let replies: [Reply]
-            if frame.calls.count == 1 {
-                replies = [await invoke(frame.calls[0], gate: gate, parent: parent)]
-            } else if frame.calls.contains(where: { tools[$0.name]?.isMutating == true }) {
-                // Serialize mixed batches so a mutation cannot race a sibling read or edit.
-                var ordered: [Reply] = []
-                for call in frame.calls {
-                    try Task.checkCancellation()
-                    ordered.append(await invoke(call, gate: gate, parent: parent))
-                }
-                replies = ordered
-            } else {
-                let parallelLanes = frame.calls.count
-                replies = await withTaskGroup(of: Reply.self) { group in
-                    for call in frame.calls { group.addTask { await invoke(call, parallelLanes: parallelLanes, gate: gate, parent: parent) } }
-                    var completed: [Reply] = []
-                    for await reply in group { completed.append(reply) }
-                    return completed.sorted { $0.id < $1.id }
-                }
-            }
+            let replies = try await runBatch(frame.calls, gate: gate, parent: parent)
             for (call, reply) in zip(frame.calls, replies) where !reply.error && changedRoot == nil {
                 if let write = tools[call.name] as? WriteTool {
                     changedRoot = write.workspace.root
@@ -235,6 +216,39 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
         }
         try Task.checkCancellation()
         throw ToolError.failed("codemode worker exited without a result")
+    }
+
+    func runBatch(_ calls: [Call], gate: ToolGate?, parent: String?) async throws -> [Reply] {
+        if calls.count == 1 { return [await invoke(calls[0], gate: gate, parent: parent)] }
+
+        // A mixed batch previously ran its gate decisions and reviews in strict call order.
+        // Hooks can have side effects, so only split mixed batches without a gate.
+        func isRead(_ call: Call) -> Bool { tools[call.name]?.isMutating == false }
+        let serialize = gate != nil && !calls.allSatisfy(isRead)
+        var remaining = calls[...]
+        var replies: [Reply] = []
+        while let first = remaining.first {
+            try Task.checkCancellation()
+            let width = serialize ? 1 : remaining.prefix(while: isRead).count
+            guard width > 1 else {
+                // A mutation (or unknown tool) always runs alone, after all preceding reads.
+                replies.append(await invoke(first, gate: gate, parent: parent))
+                remaining.removeFirst()
+                continue
+            }
+            let reads = remaining.prefix(width)
+            let ordered = await withTaskGroup(of: Reply.self) { group in
+                for call in reads {
+                    group.addTask { await invoke(call, parallelLanes: width, gate: gate, parent: parent) }
+                }
+                var completed: [Reply] = []
+                for await reply in group { completed.append(reply) }
+                return completed.sorted { $0.id < $1.id }
+            }
+            replies.append(contentsOf: ordered)
+            remaining.removeFirst(width)
+        }
+        return replies
     }
 
     private static func missingGitMetadata(_ root: URL) -> Bool {
@@ -250,7 +264,7 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
 
     /// A script's call to a tool: the host's gate is asked about it as about any call (`<parent>.<n>`), so a permission
     /// rule or hook covers what a script does too.
-    private func invoke(_ call: Frame.Call, parallelLanes: Int = 1, gate: ToolGate?, parent: String?) async -> Reply {
+    private func invoke(_ call: Call, parallelLanes: Int = 1, gate: ToolGate?, parent: String?) async -> Reply {
         do {
             try Task.checkCancellation()
             guard let tool = tools[call.name] else { throw ToolError.failed("tool is not available in codemode") }
