@@ -3,7 +3,14 @@ import Foundation
 
 /// Stateless Responses transport for the documented ChatGPT plan route.
 /// Kestrel owns the conversation, the call results, and the local tools.
-package struct OpenAIResponsesProvider: ChatProvider {
+package struct OpenAIResponsesProvider: RunScopedChatProvider {
+    private var history: EncodedInput?
+
+    func forAppendOnlyRun(reusing previous: (any ChatProvider)?) -> any ChatProvider {
+        var scoped = self
+        scoped.history = (previous as? Self)?.history ?? EncodedInput()
+        return scoped
+    }
     private let accessToken: @Sendable () async throws -> String
     private let session: URLSession
     private static let endpoint = URL(string: "https://api.openai.com/v1/responses")!
@@ -41,15 +48,14 @@ package struct OpenAIResponsesProvider: ChatProvider {
         promptCacheKey = retention == .none ? nil : PromptCacheRetention.key(conversation)
     }
 
-    func requestBody(_ request: ChatRequest) throws -> Data {
+    private static func input(_ messages: ArraySlice<Message>, system: String?, scriptCalls: inout Set<String>) -> [JSONValue] {
         var items: [JSONValue] = []
         // A leading developer item, not `instructions`: the server places instructions after the
         // input, so they would end the cached prefix instead of starting it. Pi does the same.
-        if let system = request.systemPrompt, !system.isEmpty {
+        if let system, !system.isEmpty {
             items.append(["role": .string("developer"), "content": .string(system)])
         }
-        var scriptCalls = Set<String>()
-        for message in request.messages {
+        for message in messages {
             switch message {
             case .user(let text):
                 items.append(["role": .string("user"), "content": .string(text)])
@@ -84,7 +90,11 @@ package struct OpenAIResponsesProvider: ChatProvider {
                 items.append(["type": .string(type), "call_id": .string(result.callID), "output": output])
             }
         }
-        var body: [String: JSONValue] = ["model": .string(request.model), "input": .array(items),
+        return items
+    }
+
+    func requestBody(_ request: ChatRequest) throws -> Data {
+        var body: [String: JSONValue] = ["model": .string(request.model), "input": .array([]),
                                          "store": .bool(false), "stream": .bool(true)]
         if let tier = speed.wireValue { body["service_tier"] = .string(tier) }
         if let promptCacheKey { body["prompt_cache_key"] = .string(promptCacheKey) }
@@ -112,7 +122,65 @@ package struct OpenAIResponsesProvider: ChatProvider {
         // Sorted keys keep every turn's prefix, tool schemas included, byte-identical across processes.
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        if let history {
+            return try history.encode(request, envelope: body, encoder: encoder)
+        }
+        var pending = Set<String>()
+        body["input"] = .array(Self.input(request.messages[...], system: request.systemPrompt, scriptCalls: &pending))
         return try encoder.encode(JSONValue.object(body))
+    }
+
+    // One AgentLoop append-only stretch, never shared by independent conversations.
+    // The model still gets the entire input. No server-side storage or response IDs.
+    private final class EncodedInput: @unchecked Sendable {
+        private struct Prefix {
+            let body: Data
+            let end: Int
+            let count: Int
+            let system: String
+            let pending: Set<String>
+        }
+        private let lock = NSLock()
+        private var prefix: Prefix?
+
+        func encode(_ request: ChatRequest, envelope: [String: JSONValue], encoder: JSONEncoder) throws -> Data {
+            try lock.withLock {
+                let system = request.systemPrompt ?? ""
+                let count = request.messages.count
+                let opening = Data(#"{"input":["#.utf8)
+                // Encode the empty envelope instead of searching for delimiters in untrusted text.
+                // This also picks up tier changes and newly registered tools on every request.
+                let empty = try encoder.encode(JSONValue.object(envelope))
+                let tail = empty.dropFirst(opening.count)
+                let compatible = empty.starts(with: opening) && tail.first == 93
+                if let old = prefix, compatible, count >= old.count, system.utf8.elementsEqual(old.system.utf8) {
+                    if count == old.count, old.body[old.end...] == tail { return old.body }
+                    var pending = old.pending
+                    let items = OpenAIResponsesProvider.input(request.messages.dropFirst(old.count), system: nil, scriptCalls: &pending)
+                    let extra = try encoder.encode(JSONValue.array(items))
+                    var body = Data(capacity: old.end + extra.count + tail.count)
+                    body.append(old.body[..<old.end])
+                    if !items.isEmpty {
+                        if old.end > opening.count { body.append(44) }
+                        body.append(extra.dropFirst().dropLast())
+                    }
+                    let end = body.count
+                    body.append(tail)
+                    prefix = body.count <= 2 << 20 ? Prefix(body: body, end: end, count: count, system: system, pending: pending) : nil
+                    return body
+                }
+                prefix = nil
+                var pending = Set<String>()
+                var full = envelope
+                full["input"] = .array(OpenAIResponsesProvider.input(request.messages[...], system: system, scriptCalls: &pending))
+                let body = try encoder.encode(JSONValue.object(full))
+                if compatible, (4096...(2 << 20)).contains(body.count), count > 0,
+                   body.starts(with: opening), body.suffix(tail.count) == tail {
+                    prefix = Prefix(body: body, end: body.count - tail.count, count: count, system: system, pending: pending)
+                }
+                return body
+            }
+        }
     }
 
     package func stream(_ request: ChatRequest) -> AsyncThrowingStream<ProviderEvent, Error> {
