@@ -10,27 +10,44 @@ package struct OpenAIResponsesProvider: ChatProvider {
     static let toolNamespace = "workspace"
 
     private let speed: ServiceTierSetting
+    /// One conversation's `prompt_cache_key`, also sent as its session headers, as pi does. It routes
+    /// each turn to the server that holds the previous turn's prefix; without it the plan route
+    /// reported no cached tokens at all.
+    private let promptCacheKey: String?
 
     package init(account: ChatGPTAccount = ChatGPTAccount(), fast: Bool = false) {
         self.init(account: account, speed: ServiceTierSetting(fast: fast))
     }
 
-    package init(account: ChatGPTAccount, speed: ServiceTierSetting) {
-        self.init(accessToken: { try await account.accessToken() }, session: ChatGPTHTTP.session, speed: speed)
+    /// `conversation` is the session ID. Without one, this provider's requests share a fresh key.
+    package init(account: ChatGPTAccount, speed: ServiceTierSetting, conversation: String? = nil,
+                 retention: PromptCacheRetention = .configured) {
+        self.init(accessToken: { try await account.accessToken() }, session: ChatGPTHTTP.session, speed: speed,
+                  conversation: conversation ?? UUID().uuidString.lowercased(), retention: retention)
     }
 
-    init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, fast: Bool = false) {
-        self.init(accessToken: accessToken, session: session, speed: ServiceTierSetting(fast: fast))
+    init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, fast: Bool = false,
+         conversation: String? = nil) {
+        self.init(accessToken: accessToken, session: session, speed: ServiceTierSetting(fast: fast),
+                  conversation: conversation)
     }
 
-    init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, speed: ServiceTierSetting) {
+    init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, speed: ServiceTierSetting,
+         conversation: String? = nil, retention: PromptCacheRetention = .short) {
         self.speed = speed
         self.accessToken = accessToken
         self.session = session
+        // The plan route rejects `prompt_cache_retention`, so `long` sends the same key as `short`.
+        promptCacheKey = retention == .none ? nil : PromptCacheRetention.key(conversation)
     }
 
-    private func requestBody(_ request: ChatRequest) throws -> Data {
+    func requestBody(_ request: ChatRequest) throws -> Data {
         var items: [JSONValue] = []
+        // A leading developer item, not `instructions`: the server places instructions after the
+        // input, so they would end the cached prefix instead of starting it. Pi does the same.
+        if let system = request.systemPrompt, !system.isEmpty {
+            items.append(["role": .string("developer"), "content": .string(system)])
+        }
         var scriptCalls = Set<String>()
         for message in request.messages {
             switch message {
@@ -70,7 +87,7 @@ package struct OpenAIResponsesProvider: ChatProvider {
         var body: [String: JSONValue] = ["model": .string(request.model), "input": .array(items),
                                          "store": .bool(false), "stream": .bool(true)]
         if let tier = speed.wireValue { body["service_tier"] = .string(tier) }
-        if let system = request.systemPrompt, !system.isEmpty { body["instructions"] = .string(system) }
+        if let promptCacheKey { body["prompt_cache_key"] = .string(promptCacheKey) }
         if !request.tools.isEmpty {
             let functions: [JSONValue] = request.tools.map {
                 if $0.acceptsRawScript {
@@ -92,7 +109,10 @@ package struct OpenAIResponsesProvider: ChatProvider {
             }
             body["reasoning"] = ["effort": .string(effort)]
         }
-        return try JSONEncoder().encode(JSONValue.object(body))
+        // Sorted keys keep every turn's prefix, tool schemas included, byte-identical across processes.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(JSONValue.object(body))
     }
 
     package func stream(_ request: ChatRequest) -> AsyncThrowingStream<ProviderEvent, Error> {
@@ -107,6 +127,10 @@ package struct OpenAIResponsesProvider: ChatProvider {
                     http.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                     http.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     http.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    if let conversation = PromptCacheRetention.headerValue(promptCacheKey) {
+                        http.setValue(conversation, forHTTPHeaderField: "session-id")
+                        http.setValue(conversation, forHTTPHeaderField: "x-client-request-id")
+                    }
                     let (bytes, response) = try await session.bytes(for: http)
                     let bodyTask = bytes.task
                     defer { bodyTask.cancel() }

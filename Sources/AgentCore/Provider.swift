@@ -10,6 +10,9 @@ public struct ChatRequest: Sendable {
     public var thinkingLevel: String?
     /// OpenAI's `service_tier` for this request. A provider sets it from its own `ServiceTierSetting`; callers leave it nil.
     package var serviceTier: String?
+    /// OpenAI's `prompt_cache_key` and `prompt_cache_retention`. A provider sets them for endpoints that take them.
+    package var promptCacheKey: String?
+    package var promptCacheRetention: String?
 
     // Benchmark attribution only; never encoded into provider requests.
     package enum Purpose: Sendable {
@@ -46,6 +49,32 @@ public enum ProviderEvent: Sendable {
     case toolCallFinished(index: Int, call: ToolCall)
     /// Terminal event. Include final usage here and close the stream promptly.
     case done(turn: AssistantTurn, usage: Usage?)
+}
+
+/// How long a provider is asked to keep a conversation's prompt cache, as pi's `cacheRetention`:
+/// `short` is each provider's default (Anthropic 5 minutes), `long` asks for Anthropic's 1 hour
+/// and OpenAI's 24 hours where the endpoint takes it, `none` sends no cache hints.
+package enum PromptCacheRetention: String, Sendable {
+    case none, short, long
+
+    /// `KESTREL_CACHE_RETENTION=long` or `none`; anything else is `short`.
+    package static let configured = from(ProcessInfo.processInfo.environment)
+
+    package static func from(_ environment: [String: String]) -> Self {
+        environment["KESTREL_CACHE_RETENTION"].flatMap { Self(rawValue: $0.lowercased()) } ?? .short
+    }
+
+    /// A conversation's cache key as OpenAI takes it: at most 64 characters, like pi's.
+    package static func key(_ conversation: String?) -> String? {
+        guard let conversation, !conversation.isEmpty else { return nil }
+        return String(String.UnicodeScalarView(conversation.unicodeScalars.prefix(64)))
+    }
+
+    /// A key that can also go in a header: visible ASCII only.
+    static func headerValue(_ key: String?) -> String? {
+        guard let key, key.utf8.allSatisfy({ (33...126).contains($0) }) else { return nil }
+        return key
+    }
 }
 
 public protocol ChatProvider: Sendable {

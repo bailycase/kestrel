@@ -1107,12 +1107,13 @@ public enum KestrelServer {
         let provider: any ChatProvider
         #if os(macOS)
         if launch.useChatGPT, let speed {
-            provider = OpenAIResponsesProvider(account: ChatGPTAccount(), speed: speed)
+            provider = OpenAIResponsesProvider(account: ChatGPTAccount(), speed: speed, conversation: launch.sessionID)
         } else if launch.useAnthropicHelper {
             provider = AnthropicProvider()
         } else {
             var compatible = OpenAIProvider(baseURL: launch.baseURL, apiKey: launch.apiKey, providerID: launch.providerID)
             compatible.speed = speed
+            compatible.promptCacheKey = launch.sessionID
             provider = compatible
         }
         #else

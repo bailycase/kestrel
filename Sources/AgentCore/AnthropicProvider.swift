@@ -6,12 +6,14 @@ import Foundation
 package struct AnthropicProvider: ChatProvider {
     private let credential: @Sendable () async throws -> AnthropicCredential
     private let session: URLSession
+    private let retention: PromptCacheRetention
     private static let endpoint = URL(string: "https://api.anthropic.com/v1/messages")!
 
     /// Uses the installed credential helper, looked up at each request so one installed later is found.
-    package init() {
+    package init(retention: PromptCacheRetention = .configured) {
         let resolved = HelperBox()
-        self.init(credential: { try await resolved.helper().credential() }, session: AnthropicHTTP.session)
+        self.init(credential: { try await resolved.helper().credential() }, session: AnthropicHTTP.session,
+                  retention: retention)
     }
 
     private actor HelperBox {
@@ -26,9 +28,35 @@ package struct AnthropicProvider: ChatProvider {
         }
     }
 
-    init(credential: @escaping @Sendable () async throws -> AnthropicCredential, session: URLSession) {
+    init(credential: @escaping @Sendable () async throws -> AnthropicCredential, session: URLSession,
+         retention: PromptCacheRetention = .short) {
         self.credential = credential
         self.session = session
+        self.retention = retention
+    }
+
+    /// Anthropic caches only up to a marked block, and takes at most four marks.
+    static let maximumBreakpoints = 4
+
+    /// Pi's marker: 5 minutes by default, an hour when asked for long retention.
+    private var cacheControl: JSONValue? {
+        switch retention {
+        case .none: nil
+        case .short: ["type": .string("ephemeral")]
+        case .long: ["type": .string("ephemeral"), "ttl": .string("1h")]
+        }
+    }
+
+    /// Marks the last block of the newest message when a user (or tool result) wrote it, as pi does.
+    /// Each turn moves the mark forward; only the mark moves, so the earlier bytes still match a
+    /// cached prefix, which Anthropic finds by looking back from the new mark.
+    static func markLatestMessage(_ messages: inout [JSONValue], with marker: JSONValue) {
+        guard let last = messages.last, last["role"] == .string("user"), case .array(var blocks) = last["content"],
+              case .object(var block) = blocks.last,
+              ["text", "image", "tool_result"].contains(block["type"]?.stringValue ?? "") else { return }
+        block["cache_control"] = marker
+        blocks[blocks.count - 1] = .object(block)
+        messages[messages.count - 1] = ["role": .string("user"), "content": .array(blocks)]
     }
 
     private static func thinkingConfiguration(_ request: ChatRequest) -> (budget: Int, maxTokens: Int)? {
@@ -44,30 +72,48 @@ package struct AnthropicProvider: ChatProvider {
         return (budget, max(32_000, budget + 8_192))
     }
 
-    private func requestBody(_ request: ChatRequest, systemPrefix: String?) throws -> Data {
+    func requestBody(_ request: ChatRequest, systemPrefix: String?) throws -> Data {
         let thinking = Self.thinkingConfiguration(request)
+        // Breakpoints as pi places them: every system block, the last tool and the newest user
+        // message. Two system blocks at most, so never more than four.
+        let marker = cacheControl
+        func text(_ value: String) -> JSONValue {
+            var block: [String: JSONValue] = ["type": .string("text"), "text": .string(value)]
+            if let marker { block["cache_control"] = marker }
+            return .object(block)
+        }
+        var messages = Self.wireMessages(request.messages)
+        if let marker { Self.markLatestMessage(&messages, with: marker) }
         var body: [String: JSONValue] = [
             "model": .string(request.model),
             "max_tokens": .number(Double(thinking?.maxTokens ?? 16_384)),
             "stream": .bool(true),
-            "messages": .array(Self.wireMessages(request.messages)),
+            "messages": .array(messages),
         ]
         var system: [JSONValue] = []
-        if let systemPrefix { system.append(["type": .string("text"), "text": .string(systemPrefix)]) }
+        if let systemPrefix { system.append(text(systemPrefix)) }
         if let prompt = request.systemPrompt, !prompt.isEmpty, prompt != systemPrefix {
-            system.append(["type": .string("text"), "text": .string(prompt)])
+            system.append(text(prompt))
         }
         if !system.isEmpty { body["system"] = .array(system) }
         if !request.tools.isEmpty {
-            body["tools"] = .array(request.tools.map { tool in
+            var tools: [JSONValue] = request.tools.map { tool in
                 ["name": .string(tool.name), "description": .string(tool.description),
                  "input_schema": tool.parameters]
-            })
+            }
+            if let marker, case .object(var last) = tools.last {
+                last["cache_control"] = marker
+                tools[tools.count - 1] = .object(last)
+            }
+            body["tools"] = .array(tools)
         }
         if let thinking {
             body["thinking"] = ["type": .string("enabled"), "budget_tokens": .number(Double(thinking.budget))]
         }
-        return try JSONEncoder().encode(JSONValue.object(body))
+        // Sorted keys keep every turn's prefix, tool schemas included, byte-identical across processes.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(JSONValue.object(body))
     }
 
     static func wireMessages(_ messages: [Message]) -> [JSONValue] {

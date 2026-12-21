@@ -178,8 +178,11 @@ struct ChatGPTPlanTests {
             #expect(body["stream"] == .bool(true) && body["store"] == .bool(false))
             #expect(body["previous_response_id"] == nil)
             #expect(body["model"] == .string("fixture-model"))
-            #expect(body["instructions"] == .string("Use the local tools"))
-            guard case .array(let items) = body["input"], case .array(let tools) = body["tools"] else { throw FixtureError.unexpectedRequest }
+            #expect(body["instructions"] == nil)
+            guard case .array(let all) = body["input"], case .array(let tools) = body["tools"] else { throw FixtureError.unexpectedRequest }
+            // The prompt leads the input, so it starts the cached prefix.
+            #expect(all.first == ["role": .string("developer"), "content": .string("Use the local tools")])
+            let items = Array(all.dropFirst())
             #expect(tools.count == 1 && tools.first?["name"] == .string("workspace"))
             let i = counter.mutate { $0 += 1; return $0 }
             switch i {
@@ -233,8 +236,10 @@ struct ChatGPTPlanTests {
         let counter = Locked(0)
         let session = fixtureSession { request in
             let body = try JSONValue.parse(requestBody(request))
-            guard case .array(let items) = body["input"], case .array(let namespaces) = body["tools"],
+            guard case .array(let all) = body["input"], case .array(let namespaces) = body["tools"],
                   case .array(let tools) = namespaces.first?["tools"] else { throw FixtureError.unexpectedRequest }
+            #expect(all.first?["role"] == .string("developer"))
+            let items = Array(all.dropFirst())
             #expect(tools.first?["format"]?["type"] == .string("text"))
             #expect(tools.first?["type"] == .string("custom"))
             #expect(tools.last?["type"] == .string("function"))

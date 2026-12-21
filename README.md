@@ -79,6 +79,10 @@ Use `harness-rpc --provider ID --model MODEL` for a native thread. Launch one pr
 - `deepseek` uses `DEEPSEEK_API_KEY`; `kimi` uses `KIMI_API_KEY` at `api.moonshot.ai/v1`.
 - For another Chat Completions service use `--provider partner --base-url https://example.org/v1 --model MODEL` and pass `HARNESS_API_KEY` in that process only. HTTP is allowed only on loopback. Never put credentials in URLs. A generic harness key overrides provider keys on compatible endpoints.
 
+### Prompt caching
+
+Kestrel asks providers to cache each thread's prompt, as pi does. ChatGPT requests carry a `prompt_cache_key` and `session-id` header from the thread's session ID. Requests to OpenAI's API at `api.openai.com` carry the same key. Other compatible endpoints get neither: some reject unknown fields, and most cache by prefix on their own. Claude requests through the credential helper mark the system blocks, the last tool and the newest user message with `cache_control`. That is at most four breakpoints, and the message mark moves forward each turn. Request bodies use sorted keys, so earlier turns stay byte-identical, also after a restart. `KESTREL_CACHE_RETENTION=long` asks Claude for a one-hour cache and OpenAI's API for 24 hours; the ChatGPT route keeps its default. `none` turns the hints off. A forked or copied session has a new ID, so it starts a new OpenAI key. Claude API-key threads go through Anthropic's OpenAI-compatible endpoint and get no breakpoints.
+
 ## Interactive chat
 
 Run `.build/release/kestrel --tui` on macOS for a lightweight chat in your
