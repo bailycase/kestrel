@@ -144,7 +144,8 @@ final class HostToolBridge: @unchecked Sendable {
     }
 }
 
-struct HostTool: Tool {
+struct HostTool: ToolBatchBarrier {
+    var needsBarrier: Bool { isMutating }
     let name: String
     let description: String
     let parameters: JSONValue

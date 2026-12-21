@@ -379,6 +379,13 @@ public enum AgentLoop {
             return true
         }
 
+        // A hidden shell, a restricted child or a host that did not opt in cannot
+        // gain command access through a script. Never mutate the registered tools.
+        let tools: [any Tool] = {
+            guard config.toolGate?.allowsScriptShell == true,
+                  let shell = tools.first(where: { $0.name == "shell" }) else { return tools }
+            return tools.map { ($0 as? any GatedScriptTool)?.includingShell(shell) ?? $0 }
+        }()
         let definitions = tools.map(\.definition)
         let scopedProvider = provider as? any RunScopedChatProvider
         var runProvider = initialRunProvider ?? scopedProvider?.forAppendOnlyRun() ?? provider
@@ -655,7 +662,7 @@ public enum AgentLoop {
                 // Resolve keys after earlier phases finish: a command can create
                 // or change a symlink.
                 var start = 0
-                for index in calls.indices where outputs[index] == nil && batchTools[index] is any ToolBatchBarrier {
+                for index in calls.indices where outputs[index] == nil && (batchTools[index] as? any ToolBatchBarrier)?.needsBarrier == true {
                     appendPhase(start..<index)
                     start = index + 1
                     phases.append(index..<start)

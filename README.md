@@ -238,8 +238,8 @@ the completion header notes when the workspace and its parents have no `.git`
 entry. The script's returned text is unchanged.
 
 Scripts call `tools.read`, `tools.search`, `tools.edit`, `tools.write`, and
-`tools.read_output`. `await` sequences dependent calls. Batches containing an
-edit or write run in order. Tool failures reject the promise; use
+`tools.read_output`. `await` sequences dependent calls. Adjacent independent
+reads can overlap, but edits, writes and commands run alone in call order. Tool failures reject the promise; use
 `Promise.allSettled` to keep successful results. `text()`, `console.log()` and
 `return` are the only output sent back to the model. Scripts have a 30-second
 default timeout, configurable with `timeout_ms`, and a 128-call limit.
@@ -247,7 +247,11 @@ The parent checks the worker's resident memory and stops it if it observes
 more than 256 MiB. RPC `abort` stops the worker without waiting for the
 script deadline.
 
-The worker has no shell, network, or direct filesystem APIs. Its file tools
+The worker has no native shell, network, or direct filesystem APIs. In writable RPC
+sessions a host can opt in to `await tools.shell({command, timeout})` by sending
+`set_tool_gate` with `enabled`, `results` and `scriptShell` all true and no `tools`
+filter. The parent runs the same visible shell tool under its normal gate and result
+review. Unavailable in read-only sessions. Its file tools
 have the same access as direct calls. A failed or cancelled script does not
 undo changes that already completed. MCP tools, image and model calls, and
 a persistent script store aren't available inside scripts.
@@ -321,7 +325,7 @@ get a failed response instead of a crash.
 
 A host owns its UI, permissions, and tool implementations. For example, an interactive question is an ordinary host tool: the host displays it and sends the answer as a tool result. Kestrel does not know the dialog format.
 
-By default host tools cannot be called from scripts. To expose one, register it with `"codemode":true` and a JavaScript identifier as its name. The script can then call `await tools.lookup({key:42})`. This uses the same host request, never a native JavaScript callback. Only opt in tools safe to automate. Shell and built-in names are reserved.
+By default host tools cannot be called from scripts. To expose one, register it with `"codemode":true` and a JavaScript identifier as its name. The script can then call `await tools.lookup({key:42})`. This uses the same host request, never a native JavaScript callback. Only opt in tools safe to automate. Add `"parallelRead":true` only to independent, side-effect-free host queries that can run concurrently. Shell and built-in names are reserved.
 
 A host can also shape a run without owning the loop:
 

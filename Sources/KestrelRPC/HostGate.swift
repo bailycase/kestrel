@@ -10,8 +10,6 @@ final class HostGate: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [String: CheckedContinuation<ToolGate.Decision, Never>] = [:]
     private var counter = 0
-    /// nil asks about every tool.
-    private var names: Set<String>?
     private let send: @Sendable ([String: Any]) -> Void
     private let timeout: Double
 
@@ -22,19 +20,22 @@ final class HostGate: @unchecked Sendable {
 
     /// `review`: what the host says after each call it asks about (`HostHooks.review`), when it asked for results too.
     func gate(tools: [String]?, review: (@Sendable (ToolCall, JSONValue, ToolOutput) async -> ToolOutput?)? = nil) -> ToolGate {
-        lock.withLock { names = tools.map(Set.init) }
-        var gate = ToolGate(decide: { [self] call, arguments in await decide(call, arguments) }, review: review)
+        // A later registration must not narrow the gate protecting a script already running.
+        let names = tools.map(Set.init)
+        var gate = ToolGate(decide: { [self] call, arguments in
+            guard names?.contains(call.name) ?? true else { return .allow() }
+            return await decide(call, arguments)
+        }, review: review)
         // Requests and reviews are already correlated by id for concurrent all-read batches.
         gate.supportsReadPhases = true
         return gate
     }
 
     private func decide(_ call: ToolCall, _ arguments: JSONValue) async -> ToolGate.Decision {
-        let (id, asked): (String, Bool) = lock.withLock {
+        let id = lock.withLock {
             counter += 1
-            return ("gate_\(counter)", names?.contains(call.name) ?? true)
+            return "gate_\(counter)"
         }
-        guard asked else { return .allow() }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.withLock { pending[id] = continuation }

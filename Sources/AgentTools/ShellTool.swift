@@ -400,7 +400,7 @@ public enum DefaultTools {
         """
         You are a coding agent working in the current directory.
         Use codemode for file work. Combine dependent searches, reads, and exact edits in one script when the next step can be determined from the results. Read only the relevant lines. Before relying on a helper or flag, check what its implementation does, not just its name.
-        Use shell for commands, builds, and tests. When a check is safe even if an edit fails, send the codemode edit and the shell check together in one response, in that order. Otherwise wait for the result. Inspect failures and adjust rather than repeating the same call.
+        When tools.shell is available in codemode, prefer one script for related file work, short commands and checks, awaiting each dependency. Use top-level shell for standalone or long commands. Inspect failures and adjust rather than repeating the same call.
         When done, say what changed and what you verified.
         """
         #else

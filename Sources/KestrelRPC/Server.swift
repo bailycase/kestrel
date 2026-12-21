@@ -43,6 +43,11 @@ final class Output: @unchecked Sendable {
 }
 
 struct Server {
+    static func allowsScriptShell(_ raw: [String: Any], child: Bool) -> Bool {
+        !child && raw["tools"] == nil && HostHooks.flag(raw["enabled"]) == true
+            && HostHooks.flag(raw["results"]) == true && HostHooks.flag(raw["scriptShell"]) == true
+    }
+
     let thread: AgentThread
     let transcript: Transcript
     let out: Output
@@ -247,7 +252,10 @@ struct Server {
             let on = (raw["enabled"] as? NSNumber)?.boolValue ?? true
             let names = raw["tools"] as? [String]
             let review = HostHooks.flag(raw["results"]) == true ? hooks.review(names: names.map(Set.init)) : nil
-            thread.setToolGate(ToolGate.chain(launchGate, on ? gate.gate(tools: names, review: review) : nil))
+            var hostGate = on ? gate.gate(tools: names, review: review) : nil
+            // Never infer access from a partial gate or a host that only asked for hooks.
+            hostGate?.allowsScriptShell = Self.allowsScriptShell(raw, child: childTools != nil)
+            thread.setToolGate(ToolGate.chain(launchGate, hostGate))
             respond(id: id, command: "set_tool_gate")
             return
         case "set_settle_gate":

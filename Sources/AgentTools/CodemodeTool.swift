@@ -4,7 +4,14 @@ import Darwin
 import Foundation
 
 /// Scripts can touch multiple paths. The barrier allows a later check in the same response, never a race.
-public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
+public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool, GatedScriptTool {
+    package func includingShell(_ shell: any Tool) -> any Tool {
+        guard let shell = shell as? ShellTool else { return self }
+        var copy = self
+        copy.tools[shell.name] = shell
+        return copy
+    }
+
     private var tools: [String: any Tool]
 
     package func includingHostTools(_ approved: [any Tool]) -> Self {
@@ -40,6 +47,7 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
     }
     public var description: String {
         let signatures = [
+            "shell": "shell({command, timeout?}) — gated command in the workspace, timeout in seconds; rejects on failure. Await before dependent edits.",
             "read": "read({path, from?, offset?, limit?}) — start at first line containing literal from (80 lines by default) or 1-based offset. Use from to jump straight to a definition.",
             "search": "search({pattern, path?, glob?, context?}) — regex matches with file and line",
             "edit": "edit({path, old_string, new_string, replace_all?}) or edit({path, edits: [{old_string, new_string, replace_all?}]}) — exact replacements",
@@ -51,7 +59,7 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
         Use await for dependencies and Promise.all or Promise.allSettled for independent reads.
         Combine reads, checks and exact edits in one script when possible. Throw on unexpected input before writing.
         Calls return text or reject on errors. Use text(value), console.log, or return to show only what matters.
-        No direct filesystem, shell, network, or timers. Use shell separately for builds and tests.
+        No direct filesystem, process, network, or timer APIs. \(tools["shell"] == nil ? "Use shell separately for builds and tests." : "Prefer one script for multi-step work: await parallel reads, await tools.shell({command}), then edit or verify. Use top-level shell for long commands; scripts default to 30s.")
         """ + "\n" + tools.keys.sorted().compactMap { name in signatures[name].map { "tools." + $0 } ?? "tools.\(name)(args) — see registered \(name) tool" }.joined(separator: "\n")
     }
     public var parameters: JSONValue {
@@ -266,6 +274,9 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
         do {
             try Task.checkCancellation()
             guard let tool = tools[call.name] else { throw ToolError.failed("tool is not available in codemode") }
+            if tool is ShellTool, gate?.allowsScriptShell != true {
+                throw ToolError.failed("script shell requires the host gate")
+            }
             guard call.arguments.utf8.count <= 256 * 1024,
                   case .object(let fields) = try JSONValue.parse(call.arguments) else {
                 throw ToolError.invalidArguments("expected a bounded JSON object")

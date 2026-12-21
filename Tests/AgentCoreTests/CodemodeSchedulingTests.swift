@@ -79,6 +79,32 @@ struct CodemodeSchedulingTests {
         #expect(replies[4...5].map(\.content) == ["4:after:2", "5:after:2"])
     }
 
+    @Test func shellNeedsVisibleToolAndExplicitGateAndHonorsDenyRewriteAndReview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = Workspace(root: root)
+        let base = CodemodeTool(workspaceTools: [ShellTool(workspace: workspace)])
+        let tool = try #require(base.includingShell(ShellTool(workspace: workspace)) as? CodemodeTool)
+        let command = CodemodeTool.Call(id: 1, name: "shell", arguments: #"{"command":"touch forbidden"}"#)
+        var gate = ToolGate(decide: { _, _ in .allow() })
+        #expect(try await tool.runBatch([command], gate: nil, parent: "job").first?.error == true)
+        #expect(try await tool.runBatch([command], gate: gate, parent: "job").first?.error == true)
+        gate.allowsScriptShell = true
+        #expect(try await base.runBatch([command], gate: gate, parent: "job").first?.error == true)
+        gate.decide = { call, _ in .deny("blocked \(call.name) \(call.id)") }
+        #expect(try await tool.runBatch([command], gate: gate, parent: "job").first?.content == "blocked shell job.1")
+        gate.decide = { _, _ in .allow(replacing: ["command": .string("printf approved > marker; cat marker")]) }
+        gate.review = { _, args, output in
+            #expect(args["command"]?.stringValue == "printf approved > marker; cat marker")
+            #expect(output.content.contains("approved"))
+            return .text("reviewed")
+        }
+        #expect(try await tool.runBatch([command], gate: gate, parent: "job").first?.content == "reviewed")
+        #expect(try String(contentsOf: root.appendingPathComponent("marker"), encoding: .utf8) == "approved")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("forbidden").path))
+    }
+
     @Test func mixedBatchPreservesGateAndReviewOrder() async throws {
         let probe = Probe()
         let gate = ToolGate(decide: { call, _ in

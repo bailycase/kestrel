@@ -81,6 +81,7 @@ public struct ToolGate: Sendable {
     /// A multiplexed gate can process a run of reads in a mixed script like a read-only batch.
     /// Custom and composed gates keep their existing ordering unless explicitly opted in.
     package var supportsReadPhases = false
+    package var allowsScriptShell = false
     public var decide: @Sendable (ToolCall, JSONValue) async -> Decision
     /// Asked after a call ran, with what it returned: nil keeps the output, another replaces what the model reads.
     /// This is how a host adds its own feedback to a result (a hook after a tool).
@@ -181,13 +182,23 @@ public enum ToolAliases {
 
 // A command may read or change arbitrary files. Finish earlier calls before
 // running it, and finish the command before starting later calls in its batch.
-package protocol ToolBatchBarrier: Tool {}
+package protocol ToolBatchBarrier: Tool {
+    var needsBarrier: Bool { get }
+}
+extension ToolBatchBarrier {
+    package var needsBarrier: Bool { true }
+}
 
 // Reads a set of paths, so it can't share a single file's lane. These reads
 // can overlap each other, but not mutations in the same batch phase.
 package protocol ToolBatchWideRead: Tool {}
 
 package protocol ScriptInputTool: Tool {}
+
+/// Augment only the run-local copy, after hidden tools have been removed.
+package protocol GatedScriptTool: Tool {
+    func includingShell(_ shell: any Tool) -> any Tool
+}
 
 extension Tool {
     public var definition: ToolDefinition {
