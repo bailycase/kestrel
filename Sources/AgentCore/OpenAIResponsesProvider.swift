@@ -1,7 +1,7 @@
 #if os(macOS)
 import Foundation
 
-/// Stateless Responses transport for the documented ChatGPT plan route.
+/// Full-history Responses transport for the documented ChatGPT plan route.
 /// Kestrel owns the conversation, the call results, and the local tools.
 package struct OpenAIResponsesProvider: RunScopedChatProvider {
     private var history: EncodedInput?
@@ -13,6 +13,7 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
     }
     private let accessToken: @Sendable () async throws -> String
     private let session: URLSession
+    private let webSocket: ResponsesWebSocket?
     private static let endpoint = URL(string: "https://api.openai.com/v1/responses")!
     static let toolNamespace = "workspace"
 
@@ -30,7 +31,8 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
     package init(account: ChatGPTAccount, speed: ServiceTierSetting, conversation: String? = nil,
                  retention: PromptCacheRetention = .configured) {
         self.init(accessToken: { try await account.accessToken() }, session: ChatGPTHTTP.session, speed: speed,
-                  conversation: conversation ?? UUID().uuidString.lowercased(), retention: retention)
+                  conversation: conversation ?? UUID().uuidString.lowercased(), retention: retention,
+                  webSocket: ResponsesWebSocket())
     }
 
     init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, fast: Bool = false,
@@ -40,7 +42,9 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
     }
 
     init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, speed: ServiceTierSetting,
-         conversation: String? = nil, retention: PromptCacheRetention = .short) {
+         conversation: String? = nil, retention: PromptCacheRetention = .short,
+         webSocket: ResponsesWebSocket? = nil) {
+        self.webSocket = webSocket
         self.speed = speed
         self.accessToken = accessToken
         self.session = session
@@ -185,13 +189,15 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
 
     package func stream(_ request: ChatRequest) -> AsyncThrowingStream<ProviderEvent, Error> {
         AsyncThrowingStream { output in
-            let work = Task {
+            @Sendable func perform() async {
                 do {
+                    try Task.checkCancellation()
                     let token = try await accessToken()
                     try Task.checkCancellation()
                     var http = URLRequest(url: Self.endpoint)
                     http.httpMethod = "POST"
-                    http.httpBody = try requestBody(request)
+                    let body = try requestBody(request)
+                    http.httpBody = body
                     http.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                     http.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     http.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -199,6 +205,12 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
                         http.setValue(conversation, forHTTPHeaderField: "session-id")
                         http.setValue(conversation, forHTTPHeaderField: "x-client-request-id")
                     }
+                    let scripts = Set(request.tools.filter(\.acceptsRawScript).map(\.name))
+                    if let webSocket, try await webSocket.exchange(http, body: body, scripts: scripts, output: output) {
+                        output.finish()
+                        return
+                    }
+                    try Task.checkCancellation()
                     let (bytes, response) = try await session.bytes(for: http)
                     let bodyTask = bytes.task
                     defer { bodyTask.cancel() }
@@ -226,7 +238,7 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
                         throw Self.responseError(error, status: status.statusCode, retryAfter: seconds,
                                                  requestID: status.value(forHTTPHeaderField: "x-request-id"))
                     }
-                    var reader = ResponsesStream(scriptNames: Set(request.tools.filter(\.acceptsRawScript).map(\.name)))
+                    var reader = ResponsesStream(scriptNames: scripts)
                     for try await line in bytes.lines {
                         try Task.checkCancellation()
                         for event in try reader.consume(line) { output.yield(event) }
@@ -244,6 +256,10 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
                 } catch {
                     output.finish(throwing: error)
                 }
+            }
+            let work = Task {
+                if let webSocket { await webSocket.withTurn(perform) }
+                else { await perform() }
             }
             output.onTermination = { _ in work.cancel() }
         }

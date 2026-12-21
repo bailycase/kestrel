@@ -441,6 +441,126 @@ struct ChatGPTPlanTests {
         }
     }
 
+    private final class Socket: ResponsesSocket {
+        let sent = Locked<[String]>([])
+        let closed = Locked(false)
+        let frames: Locked<[String]>
+        var failSend: Bool { frames.read().first == "fail-send" }
+        init(_ frames: [String]) { self.frames = Locked(frames) }
+        func send(_ text: String) async throws {
+            sent.mutate { $0.append(text) }
+            if failSend { throw ChatGPTError("fixture-secret") }
+        }
+        func receive() async throws -> String {
+            guard let frame = frames.mutate({ $0.isEmpty ? nil : $0.removeFirst() }) else {
+                throw ChatGPTError("fixture-secret")
+            }
+            if frame == "block" { try await Task.sleep(for: .seconds(30)) }
+            return frame
+        }
+        func close() { closed.mutate { $0 = true } }
+    }
+
+    @Test func webSocketSerializesAndReusesOnlyWithinOneCredential() async throws {
+        let session = fixtureSession { _ in Issue.record("unexpected HTTP request"); throw FixtureError.unexpectedRequest }
+        defer { session.invalidateAndCancel() }
+        let delta = #"{"type":"response.output_text.delta","delta":"hello"}"#
+        let completed = try Self.completed([])
+        let first = Socket([delta, completed, delta, completed])
+        let second = Socket([delta, completed])
+        let token = Locked("one")
+        let opened = Locked(0)
+        let webSocket = ResponsesWebSocket { request in
+            #expect(request.url?.absoluteString == "wss://api.openai.com/v1/responses")
+            #expect(request.httpMethod == "GET" && request.httpBody == nil)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token.read())")
+            #expect(request.value(forHTTPHeaderField: "session-id") == "fixture-id")
+            return opened.mutate { $0 += 1; return $0 == 1 ? first : second }
+        }
+        let provider = OpenAIResponsesProvider(accessToken: { token.read() }, session: session, speed: .init(fast: true),
+                                               conversation: "fixture-id", webSocket: webSocket)
+        let request = ChatRequest(model: "example", messages: [.user("a"), .user("b")])
+        @Sendable func turn() async throws {
+            var events = 0
+            for try await event in provider.stream(request) {
+                switch event {
+                case .textDelta("hello"): #expect(events == 0)
+                case .done(_, let usage): #expect(events == 1 && usage?.inputTokens == 19)
+                default: Issue.record("unexpected event")
+                }
+                events += 1
+            }
+            #expect(events == 2)
+        }
+        async let a: Void = turn()
+        async let b: Void = turn()
+        _ = try await (a, b)
+        #expect(!first.closed.read() && opened.read() == 1 && first.sent.read().count == 2)
+        token.mutate { $0 = "two" }
+        try await turn()
+        #expect(first.closed.read() && opened.read() == 2 && second.sent.read().count == 1)
+        let sent = try #require(first.sent.read().first)
+        let frame = try JSONValue.parse(Data(sent.utf8))
+        #expect(frame["type"] == .string("response.create") && frame["store"] == .bool(false))
+        #expect(frame["stream"] == nil && frame["previous_response_id"] == nil)
+        #expect(frame["service_tier"] == .string("priority"))
+        #expect(try frame["input"] == JSONValue.parse(provider.requestBody(request))["input"])
+    }
+
+    @Test func webSocketUpgradeRejectionUsesUnchangedHTTPAndCoolsDown() async throws {
+        let opened = Locked(0), posts = Locked(0)
+        let session = fixtureSession { request in
+            let body = try JSONValue.parse(requestBody(request))
+            #expect(request.httpMethod == "POST" && body["stream"] == .bool(true) && body["type"] == nil)
+            posts.mutate { $0 += 1 }
+            return try .events([Self.completed([])])
+        }
+        defer { session.invalidateAndCancel() }
+        let provider = OpenAIResponsesProvider(accessToken: { "fixture" }, session: session, speed: .init(fast: false),
+                                               webSocket: ResponsesWebSocket { _ in
+            opened.mutate { $0 += 1 }
+            throw URLError(.badServerResponse)
+        })
+        for _ in 0..<2 {
+            for try await _ in provider.stream(.init(model: "fixture", messages: [.user("hi")])) {}
+        }
+        #expect(opened.read() == 1 && posts.read() == 2)
+    }
+
+    @Test(arguments: [["fail-send"], [], ["malformed"], [#"{"type":"response.incomplete"}"#],
+                      [#"{"type":"error","error":{"message":"fixture-secret"}}"#]])
+    func webSocketNeverReplaysAfterSend(frames: [String]) async throws {
+        let session = fixtureSession { _ in Issue.record("duplicate request"); throw FixtureError.unexpectedRequest }
+        defer { session.invalidateAndCancel() }
+        let socket = Socket(frames)
+        let provider = OpenAIResponsesProvider(accessToken: { "fixture" }, session: session, speed: .init(fast: false),
+                                               webSocket: ResponsesWebSocket { _ in socket })
+        let (_, result) = await collect(AgentLoop.run(messages: [.user("hi")], provider: provider, tools: [],
+                                                      config: .init(model: "fixture", retryDelay: .zero)))
+        let failure = try #require(result?.failure)
+        #expect(!String(describing: failure).contains("fixture-secret"))
+        #expect(socket.sent.read().count == 1 && socket.closed.read() && result?.stats.retries == 0)
+    }
+
+    @Test func webSocketCancellationClosesAndDiscardsConnection() async throws {
+        let session = fixtureSession { _ in Issue.record("unexpected fallback"); throw FixtureError.unexpectedRequest }
+        defer { session.invalidateAndCancel() }
+        let first = Socket([#"{"type":"response.output_text.delta","delta":"hi"}"#, "block"])
+        let second = try Socket([Self.completed([])])
+        let opened = Locked(0)
+        let provider = OpenAIResponsesProvider(accessToken: { "fixture" }, session: session, speed: .init(fast: false),
+                                               webSocket: ResponsesWebSocket { _ in
+            opened.mutate { $0 += 1; return $0 == 1 ? first : second }
+        })
+        let request = ChatRequest(model: "fixture", messages: [.user("hi")])
+        let consumer = Task {
+            for try await _ in provider.stream(request) { withUnsafeCurrentTask { $0?.cancel() } }
+        }
+        _ = await consumer.result
+        for try await _ in provider.stream(request) {}
+        #expect(first.closed.read() && opened.read() == 2 && second.sent.read().count == 1)
+    }
+
     private static func completed(_ output: [JSONValue]) throws -> String {
         let frame: JSONValue = ["type": .string("response.completed"), "response": ["status": .string("completed"),
             "output": .array(output), "usage": ["input_tokens": .number(19), "output_tokens": .number(8),

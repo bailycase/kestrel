@@ -1,5 +1,11 @@
 import Foundation
 
+/// The request may already be running remotely. Even before the first delta,
+/// retrying it as a transient transport error could duplicate an inference.
+struct UncertainDelivery: Error, CustomStringConvertible {
+    let description: String
+}
+
 public struct AgentConfig: Sendable {
     public var model: String
     public var systemPrompt: String
@@ -494,6 +500,7 @@ public enum AgentLoop {
                     }
                 } catch {
                     failure = Task.isCancelled ? .cancelled : RunFailure(error)
+                    if error is UncertainDelivery { emittedProgress = true }
                 }
                 stats.providerDuration += clock.now - requestStart
                 config.tracePhase?(.settling)
