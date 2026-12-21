@@ -62,6 +62,10 @@ struct Server {
     let maxOutput: Int
     /// Nil where the provider has no speeds.
     let speed: ServiceTierSetting?
+    /// A host's hold at the run's next boundary (`hold_at_boundary`).
+    let hold: BoundaryHold
+    /// Restart recovery's accepted operations (`resume_session`).
+    let ledger: RecoveryLedger
 
     private let catalogRequests = DispatchGroup()
 
@@ -163,6 +167,23 @@ struct Server {
                 respond(id: id, command: "fork_session", success: false, error: error.localizedDescription)
             }
             return
+        case "hold_at_boundary":
+            // While on, a run holds before its next model request at a boundary another harness can continue from, and
+            // says so (`boundary_held`); off lets a held run go on.
+            hold.set((raw["enabled"] as? NSNumber)?.boolValue ?? true)
+            respond(id: id, command: "hold_at_boundary", data: ["holding": hold.isHolding])
+            return
+        case "get_restart_recovery":
+            respond(id: id, command: "get_restart_recovery",
+                    data: RecoveryLedger.state(thread: thread, transcript: transcript, ledger: ledger, sessionID: sessionID))
+            return
+        case "get_recovery_operation":
+            let operation = (raw["operationID"] as? String ?? "").lowercased()
+            respond(id: id, command: "get_recovery_operation", data: ["receipt": ledger.receipt(operation) ?? NSNull()])
+            return
+        case "resume_session":
+            resume(id: id, token: raw["token"] as? String ?? "", operation: (raw["operationID"] as? String ?? "").lowercased())
+            return
         case "get_capabilities":
             respond(id: id, command: "get_capabilities", data: [
                 "engine": "kestrel", "protocolVersion": 1, "provider": providerLabel,
@@ -170,7 +191,7 @@ struct Server {
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
-                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "hostTools": allowHostTools, "hostToolBlocks": true, "holdAtBoundary": true, "restartRecovery": true, "seedHistory": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -259,6 +280,7 @@ struct Server {
             runPrompt(message, images: attachments)
         case .abort:
             thread.abort()
+            hold.releaseAll()
             // A host tool may still be waiting for its answer; release it so the
             // run can settle instead of sitting until the timeout.
             bridge.failAll("the run was aborted", notify: "aborted")
@@ -307,7 +329,9 @@ struct Server {
                         "tokensBefore": .number(Double(outcome.tokensBefore)),
                         "estimatedTokensAfter": .number(Double(outcome.estimatedTokensAfter)),
                     ])
-                    transcript.append(Transcript.compactionSummary(outcome.summary, tokensBefore: outcome.tokensBefore, at: transcript.stamp()))
+                    let kept = AgentThread.summary(of: thread.messages())
+                    transcript.append(Transcript.compactionSummary(kept.summary, tokensBefore: outcome.tokensBefore,
+                                                                   keptMessages: kept.kept, at: transcript.stamp()))
                     out.event(.compactionEnd(reason: "manual", result: result, aborted: false, willRetry: false, errorMessage: nil))
                     respond(
                         id: id, command: "compact",
@@ -422,6 +446,36 @@ struct Server {
         // acknowledged, then dropped by the thread's own guard.
         let stream = thread.send(text, images: images)
         transcript.promiseUser()
+        consume(stream)
+    }
+
+    /// `resume_session`: continues the conversation as it stands, without a new message, under a host's operation id
+    /// and the checkpoint token it read (`get_restart_recovery`). The same operation asked again answers what it did.
+    private func resume(id: String?, token: String, operation: String) {
+        func refuse(_ reason: String) { respond(id: id, command: "resume_session", success: false, error: reason) }
+        guard UUID(uuidString: operation) != nil, token.count == 64 else { return refuse("recovery_invalid") }
+        if let prior = ledger.receipt(operation) {
+            guard prior["token"] as? String == token else { return refuse("recovery_operation_conflict") }
+            return respond(id: id, command: "resume_session", data: prior)
+        }
+        let state = RecoveryLedger.state(thread: thread, transcript: transcript, ledger: ledger, sessionID: sessionID)
+        guard let checkpoint = state["checkpoint"] as? [String: Any] else { return refuse(state["refusal"] as? String ?? "recovery_unavailable") }
+        guard checkpoint["token"] as? String == token else { return refuse("recovery_stale") }
+        let receipt: [String: Any] = ["operationID": operation, "token": token, "sessionID": sessionID, "kind": "restart",
+                                      "state": "accepted", "transcriptCount": transcript.position.count]
+        // Written before the run can call a model: a crash from here on reads as an unknown outcome, never a reason to run again.
+        ledger.record(receipt)
+        let stream = thread.resume()
+        respond(id: id, command: "resume_session", data: receipt)
+        let ledger = self.ledger, session = sessionID, count = transcript.position.count
+        // A run that settled, stopped or not, has its outcome in the conversation.
+        consume(stream) { _ in
+            ledger.record(["operationID": operation, "token": token, "sessionID": session, "kind": "restart",
+                           "state": "settled", "transcriptCount": count])
+        }
+    }
+
+    private func consume(_ stream: AsyncStream<ThreadEvent>, settled: (@Sendable (Bool) -> Void)? = nil) {
         out.object(["type": "agent_start"])
         out.object(["type": "turn_start"])
 
@@ -435,6 +489,7 @@ struct Server {
             var turnAssistant: [String: Any]?
             var toolResults: [[String: Any]] = []
             var decodedArguments: [String: (raw: String, parsed: JSONValue?)] = [:]
+            var compacted: (summary: String, kept: Int)?
 
             func arguments(for call: ToolCall) -> JSONValue? {
                 // Stream completion, the assistant message and tool start all expose the same arguments.
@@ -567,12 +622,19 @@ struct Server {
                     out.object(["type": "message_end", "message": result])
                 case .compactionStarted:
                     out.event(.compactionStart(reason: "auto"))
+                case .compacted(let summary, let kept):
+                    compacted = (summary, kept)
+                case .boundary:
+                    hold.pass()
                 case .compactionFinished(let tokensAfter):
-                    transcript.append(Transcript.compactionSummary("", tokensBefore: lastContextTokens, at: transcript.stamp()))
+                    let summary = compacted?.summary ?? ""
+                    transcript.append(Transcript.compactionSummary(summary, tokensBefore: lastContextTokens,
+                                                                   keptMessages: compacted?.kept, at: transcript.stamp()))
+                    compacted = nil
                     out.event(.compactionEnd(
                         reason: "auto",
                         result: .object([
-                            "summary": .string(""),
+                            "summary": .string(summary),
                             "tokensBefore": .number(Double(lastContextTokens)),
                             "estimatedTokensAfter": .number(Double(tokensAfter))
                         ]),
@@ -603,6 +665,7 @@ struct Server {
                     transcript.settlePromises()
                     out.object(["type": "agent_end", "messages": lastAssistant.map { [$0] } ?? []])
                     out.event(.agentSettled(aborted: aborted))
+                    settled?(aborted)
                 case .failed:
                     break
                 case .sessionWriteFailed(let message):
@@ -781,6 +844,8 @@ struct Launch {
     var mcpCommands: [String] = []
     var mcpTimeout: Double = 30
     var cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    /// Another harness's conversation to take into the session before serving it (`SeedHistory`).
+    var seedHistory: URL?
 
     /// `apiKeys` are keys a host holds in memory, by provider ID. One is used only for that provider's own fixed
     /// endpoint, and never when this launch names its own base URL or key.
@@ -867,6 +932,8 @@ struct Launch {
                 if let raw = next("--mcp-timeout"), let value = Double(raw), value > 0 { launch.mcpTimeout = value }
             case "--cwd":
                 if let raw = next("--cwd") { launch.cwd = URL(fileURLWithPath: raw) }
+            case "--seed-history":
+                if let raw = next("--seed-history") { launch.seedHistory = URL(fileURLWithPath: raw) }
             default:
                 break
             }
@@ -1061,6 +1128,14 @@ public enum KestrelServer {
 
         let session: SessionStore?
         do {
+            // The seed goes into the session before it is opened to serve, so the thread starts with all of it.
+            if let seed = launch.seedHistory {
+                guard let directory = launch.sessionDirectory else { throw SeedHistory.Failure(description: "--seed-history needs a session") }
+                let url = try SessionStore.path(in: directory, id: launch.sessionID)
+                let store = try SessionStore(url: url, id: launch.sessionID, workingDirectory: launch.cwd)
+                let seeded = Transcript(session: store, provider: launch.providerLabel ?? launch.providerID ?? "deepseek", model: launch.model)
+                try SeedHistory.apply(seed, session: store, transcript: seeded)
+            }
             session = try launch.sessionDirectory.map { directory in
                 let url = try SessionStore.path(in: directory, id: launch.sessionID)
                 return try SessionStore(url: url, id: launch.sessionID, workingDirectory: launch.cwd)
@@ -1186,6 +1261,8 @@ public enum KestrelServer {
 
         let out = Output()
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
+        let hold = BoundaryHold { out.object(["type": "boundary_held", "sessionId": launch.sessionID]) }
+        thread.setBeforeRequest { conversation in await hold.wait(conversation) }
         let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
         Server(
             thread: thread,
@@ -1203,7 +1280,9 @@ public enum KestrelServer {
             sessionFile: sessionFile,
             contextWindow: ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000,
             maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000,
-            speed: speed
+            speed: speed,
+            hold: hold,
+            ledger: RecoveryLedger(session: sessionFile)
         ).run()
         exit(0)
     }

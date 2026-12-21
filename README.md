@@ -289,7 +289,8 @@ Commands: `prompt`, `abort`, `steer`, `follow_up`, `clear_queue`, `get_state`,
 `get_messages`, `get_session_stats`, `get_available_thinking_levels`,
 `get_available_models`, `set_model`, `set_thinking_level`, `set_auto_compaction`,
 `compact`, `get_commands`, `register_tools`, `tool_response`, `tool_output`,
-`get_capabilities`, `fork_session`.
+`get_capabilities`, `fork_session`, `hold_at_boundary`, `get_restart_recovery`,
+`resume_session`, `get_recovery_operation`.
 
 Use `--session-dir DIR --session-id ID` to persist or reopen a native journal.
 Send `{"type":"fork_session","sessionId":"new-id"}` while idle to copy committed history,
@@ -314,6 +315,12 @@ A host can also shape a run without owning the loop:
 A tool can return pictures beside its text (an MCP `image` block, such as a screenshot). They are saved with the result, shown to the host as `image` content, and sent to the model: inside the result where the API takes that, and as a user message after the tool results where it does not.
 
 `--copy-session <file> --to <dir> [--id <id>] [--cwd <folder>] [--move]` copies a saved conversation, with its transcript, under a new id or for a folder that moved, with no server running.
+
+A host can move a conversation between Kestrel and another harness, mid-run included:
+
+- `hold_at_boundary` with `enabled: true` holds the run before its next model request, at a boundary any harness can continue from (the conversation ends with the user's message or with tool results, none of them failed), and writes `{"type":"boundary_held","sessionId"}` once every message before it is out. `enabled: false` lets it go on; `abort` ends it there.
+- `--seed-history <file>` takes another harness's conversation into the session before serving it: a JSON object with `messages`, the conversation in the shape `get_messages` answers (`user`, `assistant`, `toolResult`, `custom`, `branchSummary`, `compactionSummary`, `bashExecution`, each with its millisecond `timestamp`), and optionally `context`, what that harness last gave its model. Only messages newer than the session's newest are added, so a seed given twice changes nothing and a conversation coming back adds only what was said elsewhere. Reasoning another provider sealed for itself (signatures, encrypted or redacted reasoning) is dropped; tool call ids a provider can't take are renamed alike in the call and its result.
+- `get_restart_recovery` answers a `checkpoint` (`token`, `fence`) when the conversation ends at such a boundary, or a `refusal` (`recovery_completed` when the last reply finished). `resume_session` with that `token` and an `operationID` continues the conversation without a new message; the operation is written to `<session-id>.harness-recovery` before the run starts and again when it settles, and `get_recovery_operation` reads it back (`accepted` after a crash means the outcome is unknown). Asked again, the same operation answers what it did.
 
 A host can serve its own tools. `register_tools` takes definitions of
 `{"name", "description", "parameters"}`. When the model calls one, the engine
@@ -431,6 +438,7 @@ makes it exit nonzero.
 scripts/check.sh
 scripts/check.sh --ios                  # also build both libraries for iOS
 python3 scripts/rpc-robustness.py       # only the offline RPC checks
+python3 scripts/rpc-handoff.py          # seeding, holds and continuing, against a scripted provider
 ```
 
 ## Property checks

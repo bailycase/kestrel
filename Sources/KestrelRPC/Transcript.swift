@@ -18,6 +18,10 @@ final class Transcript: @unchecked Sendable {
     private var lines: [Data] = []
     private var tally = Counts()
     private var lastStamp = 0.0
+    /// The newest message's own time (ms), 0 for none: what a seed is newer than.
+    private var newest = 0.0
+    /// How many messages there are, and where the latest user message is among them (-1 for none).
+    private var lastUser = -1
     private var promised = 0
     private let file: FileHandle?
 
@@ -66,14 +70,24 @@ final class Transcript: @unchecked Sendable {
         lines.append(data)
         switch message["role"] as? String {
         case "user":
+            lastUser = lines.count - 1
             tally.user += 1
             if promised > 0 { promised -= 1 }
         case "assistant": tally.assistant += 1
         case "toolResult": tally.toolResults += 1
         default: break
         }
-        if let time = message["timestamp"] as? Double { lastStamp = max(lastStamp, time) }
+        if let time = message["timestamp"] as? Double {
+            lastStamp = max(lastStamp, time)
+            newest = max(newest, time)
+        }
     }
+
+    /// The newest message's time in milliseconds, 0 when there are none.
+    var newestTime: Double { lock.withLock { newest } }
+
+    /// How many messages the transcript holds, and the index of its latest user message (-1 for none).
+    var position: (count: Int, lastUser: Int) { lock.withLock { (lines.count, lastUser) } }
 
     /// What the transcript holds, counting a prompt that was accepted and is about to be written: a host that asks
     /// right after its prompt is taken reads it as part of the thread.
@@ -156,8 +170,11 @@ final class Transcript: @unchecked Sendable {
     }
 
     /// Where a compaction replaced the model's older context with `summary`. The messages before it stay in the transcript.
-    static func compactionSummary(_ summary: String, tokensBefore: Int, at time: Double) -> [String: Any] {
-        ["role": "compactionSummary", "summary": summary, "tokensBefore": tokensBefore, "timestamp": time]
+    /// `keptMessages`: how many of the messages before it the model's context still holds after the summary.
+    static func compactionSummary(_ summary: String, tokensBefore: Int, keptMessages: Int? = nil, at time: Double) -> [String: Any] {
+        var message: [String: Any] = ["role": "compactionSummary", "summary": summary, "tokensBefore": tokensBefore, "timestamp": time]
+        if let keptMessages { message["keptMessages"] = keptMessages }
+        return message
     }
 
     static func usage(_ usage: Usage, cost: Double?) -> [String: Any] {

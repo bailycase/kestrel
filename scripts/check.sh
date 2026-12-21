@@ -14,6 +14,7 @@ swift test
 
 echo "== RPC robustness and restart (no key needed)"
 python3 scripts/rpc-robustness.py
+python3 scripts/rpc-handoff.py
 
 if [ "$(uname -s)" = Darwin ]; then
     echo "== provider routes (no key needed)"

@@ -24,6 +24,9 @@ public struct CompactionPolicy: Sendable, Equatable {
 /// same model in one tool-free request. The recent messages stay verbatim so
 /// the agent keeps its working state.
 public enum Compactor {
+    /// How a compacted context's first message, the summary, begins.
+    public static let summaryPrefix = "[Summary of the earlier conversation]\n"
+
     static let maxTranscriptCharacters = 240_000
     package static let maxAutomaticAttempts = 3
 
@@ -93,7 +96,7 @@ public enum Compactor {
         let older = messages[..<boundary]
         let recent = Array(messages[boundary..<messages.count])
 
-        let summaryPrefix = "[Summary of the earlier conversation]\n"
+        let summaryPrefix = Self.summaryPrefix
         // Keep the prior checkpoint verbatim, outside the bounded transcript,
         // but do not copy it into both the system prompt and the transcript.
         let carried: String?

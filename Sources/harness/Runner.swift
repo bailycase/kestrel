@@ -338,7 +338,7 @@ private func attempt(
             break
         case .userMessage:
             break
-        case .compactionStarted, .compactionFinished:
+        case .compactionStarted, .compactionFinished, .boundary:
             break
         case .toolFinished(let message):
             log("← \(message.name) \(message.isError ? "error" : "ok") · \(preview(message.content, limit: 160))")
