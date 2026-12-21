@@ -333,6 +333,44 @@ public final class AgentThread: @unchecked Sendable {
     /// Follow-ups queued while it runs get a run of their own inside the same
     /// stream, so `.settled` still arrives once, after the last of them.
     public func send(_ text: String, images: [ImageAttachment] = []) -> AsyncStream<ThreadEvent> {
+        run(images.isEmpty ? .user(text) : .userImages(text: text, images: images))
+    }
+
+    /// Whether the conversation can go on where it stands with no new message (`resume`).
+    public enum Continuation: Sendable, Equatable {
+        /// A run or a compaction is in flight.
+        case busy
+        /// The model's last turn asked for tools whose results were never recorded: one may have run, and won't be run again.
+        case uncertainTool
+        /// The model answered last: there is nothing to go on with.
+        case complete
+        /// The conversation ends with input the model hasn't answered (a message, or tool results). `records` counts it.
+        case ready(records: Int)
+    }
+
+    public func continuation() -> Continuation {
+        lock.withLock {
+            if running || compacting { return .busy }
+            guard let last = history.last else { return .complete }
+            if case .assistant(let turn) = last { return turn.toolCalls.isEmpty ? .complete : .uncertainTool }
+            return .ready(records: history.count)
+        }
+    }
+
+    /// Goes on with the conversation where it stands, with no new message: a host's continuation of a turn that a failure, a
+    /// stop or the process ending cut short (`continuation()` is `.ready`). Fails at once otherwise.
+    public func resume() -> AsyncStream<ThreadEvent> {
+        guard case .ready = continuation() else {
+            return AsyncStream { continuation in
+                continuation.yield(.failed(.invalidInput("there is nothing to continue")))
+                continuation.finish()
+            }
+        }
+        return run(nil)
+    }
+
+    /// A run that starts with `firstMessage`, or that continues the conversation as it is when nil.
+    private func run(_ firstMessage: Message?) -> AsyncStream<ThreadEvent> {
         AsyncStream { continuation in
             lock.lock()
             if running || compacting {
@@ -345,22 +383,23 @@ public final class AgentThread: @unchecked Sendable {
             runID = id
             stopRequested = false
             stopFlag.reset()
-            let firstMessage: Message = images.isEmpty
-                ? .user(text)
-                : .userImages(text: text, images: images)
-            history.append(firstMessage)
+            if let firstMessage { history.append(firstMessage) }
             sink = continuation
             lock.unlock()
 
             Task {
-                // One pass per prompt: the caller's, then whatever was queued while
+                // One pass per prompt: the caller's (or the continuation, which has none), then whatever was queued while
                 // a run was in flight.
                 var prompt: Message? = firstMessage
-                while let current = prompt {
+                var continuing = firstMessage == nil
+                while continuing || prompt != nil {
+                    continuing = false
                     continuation.yield(.runStarted)
                     continuation.yield(.turnStarted)
-                    continuation.yield(.userMessage(current))
-                    self.save(.userMessage(current), to: continuation)
+                    if let current = prompt {
+                        continuation.yield(.userMessage(current))
+                        self.save(.userMessage(current), to: continuation)
+                    }
 
                     let (base, config, tools, scoped) = lock.withLock {
                         appendOnlyProvider = (provider as? any RunScopedChatProvider)?

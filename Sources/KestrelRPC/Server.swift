@@ -58,6 +58,8 @@ struct Server {
     let commands: Commands
     let sessionID: String
     let sessionFile: URL?
+    /// Continuations' receipts (`Recovery`).
+    let recovery: Recovery
     let contextWindow: Int
     let maxOutput: Int
     /// Nil where the provider has no speeds.
@@ -163,6 +165,16 @@ struct Server {
                 respond(id: id, command: "fork_session", success: false, error: error.localizedDescription)
             }
             return
+        case "get_restart_recovery":
+            respond(id: id, command: "get_restart_recovery", data: restartCheckpoint())
+            return
+        case "recover_checkpoint", "resume_session":
+            continueTurn(raw, id: id, command: type ?? "")
+            return
+        case "get_recovery_operation":
+            respond(id: id, command: "get_recovery_operation",
+                    data: ["receipt": recovery.receipt(raw["operationID"] as? String ?? "") ?? NSNull()])
+            return
         case "get_capabilities":
             respond(id: id, command: "get_capabilities", data: [
                 "engine": "kestrel", "protocolVersion": 1, "provider": providerLabel,
@@ -170,7 +182,7 @@ struct Server {
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
-                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true, "checkpointRecovery": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -422,6 +434,83 @@ struct Server {
         // acknowledged, then dropped by the thread's own guard.
         let stream = thread.send(text, images: images)
         transcript.promiseUser()
+        run(stream)
+    }
+
+    // MARK: - Continuing a turn
+
+    /// The failed or stopped turn a person's Continue goes on with (`get_state`'s `checkpointRecovery`): the transcript's newest
+    /// message is the assistant's error or stop, and the conversation ends with input the model hasn't answered.
+    private func failureCheckpoint() -> [String: Any] {
+        switch thread.continuation() {
+        case .busy: return ["version": 1, "refusal": "recovery_busy"]
+        case .uncertainTool: return ["version": 1, "refusal": "recovery_uncertain_tool"]
+        case .complete: return ["version": 1, "refusal": "recovery_not_failed"]
+        case .ready(let records):
+            guard let last = transcript.lastMessage(), last["role"] as? String == "assistant",
+                  ["error", "aborted"].contains(last["stopReason"] as? String ?? ""),
+                  let time = (last["timestamp"] as? NSNumber)?.int64Value else { return ["version": 1, "refusal": "recovery_not_failed"] }
+            let failed = "failure:\(time)"
+            if recovery.consumed(failed) { return ["version": 1, "refusal": "recovery_consumed"] }
+            return ["version": 1, "checkpoint": ["token": Recovery.digest(sessionID, "failure", failed, String(records)), "failedEntryID": failed]]
+        }
+    }
+
+    /// What a host that restarted may go on with: a turn the process ending cut short, its input recorded and not yet answered.
+    /// The fence names the conversation as it stands, so a host continues only the one it saw.
+    private func restartCheckpoint() -> [String: Any] {
+        switch thread.continuation() {
+        case .busy: return ["version": 1, "refusal": "recovery_busy"]
+        case .uncertainTool: return ["version": 1, "refusal": "recovery_uncertain_tool"]
+        case .complete: return ["version": 1, "refusal": "recovery_completed"]
+        case .ready(let records):
+            let last = transcript.lastMessage()
+            let leaf = "\(last?["role"] as? String ?? "none"):\((last?["timestamp"] as? NSNumber)?.int64Value ?? 0)"
+            return ["version": 1, "checkpoint": ["token": Recovery.digest(sessionID, "restart", leaf, String(records)),
+                                                 "fence": Recovery.digest(sessionID, leaf, String(records)), "leafID": leaf]]
+        }
+    }
+
+    /// `recover_checkpoint` (a failure's Continue) and `resume_session` (after a restart): the continuation the token names runs
+    /// once, its receipt saved first. A repeated operation answers with its receipt and runs nothing.
+    private func continueTurn(_ raw: [String: Any], id: String?, command: String) {
+        let operation = raw["operationID"] as? String ?? "", token = raw["token"] as? String ?? ""
+        guard !operation.isEmpty, !token.isEmpty else {
+            respond(id: id, command: command, success: false, error: "recovery_invalid")
+            return
+        }
+        if let previous = recovery.receipt(operation) {
+            respond(id: id, command: command, success: previous["token"] as? String == token, data: previous)
+            return
+        }
+        let restart = command == "resume_session"
+        let checkpoint = restart ? restartCheckpoint() : failureCheckpoint()
+        guard let point = checkpoint["checkpoint"] as? [String: Any], point["token"] as? String == token else {
+            let refusal = checkpoint["refusal"] as? String ?? "recovery_stale"
+            if refusal == "recovery_busy" {
+                // A definite refusal the host may read back and try again after.
+                try? recovery.record(["operationID": operation, "token": token, "sessionID": sessionID, "state": "refused", "error": refusal])
+            }
+            respond(id: id, command: command, success: false, error: refusal)
+            return
+        }
+        var receipt: [String: Any] = ["operationID": operation, "token": token, "sessionID": sessionID, "state": "accepted",
+                                      "kind": restart ? "restart" : "failure"]
+        if let failed = point["failedEntryID"] { receipt["failedEntryID"] = failed }
+        if let leaf = point["leafID"] { receipt["leafID"] = leaf; receipt["failedEntryID"] = leaf }
+        do { try recovery.record(receipt) } catch {
+            respond(id: id, command: command, success: false, error: "recovery_unavailable")
+            return
+        }
+        let stream = thread.resume()
+        respond(id: id, command: command, data: receipt)
+        let recovery = recovery
+        run(stream) { recovery.settle(operation) }
+    }
+
+    /// Streams a run to the host: the events of `stream` as pi's RPC names them, each message saved in the transcript.
+    /// `settled` runs once it ends.
+    private func run(_ stream: AsyncStream<ThreadEvent>, settled: (@Sendable () -> Void)? = nil) {
         out.object(["type": "agent_start"])
         out.object(["type": "turn_start"])
 
@@ -600,6 +689,7 @@ struct Server {
                 case .queueChanged(let steering, let followUp):
                     out.event(.queueUpdate(steering: steering, followUp: followUp))
                 case .settled(let aborted):
+                    settled?()
                     transcript.settlePromises()
                     out.object(["type": "agent_end", "messages": lastAssistant.map { [$0] } ?? []])
                     out.event(.agentSettled(aborted: aborted))
@@ -708,6 +798,7 @@ struct Server {
         if let file = sessionFile {
             data["sessionFile"] = file.path
         }
+        data["checkpointRecovery"] = failureCheckpoint()
         return data
     }
 
@@ -1207,6 +1298,7 @@ public enum KestrelServer {
             commands: Commands(skills: skills, templates: Commands.templates(in: launch.promptDirectories)),
             sessionID: launch.sessionID,
             sessionFile: sessionFile,
+            recovery: Recovery(session: sessionFile),
             contextWindow: ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000,
             maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000,
             speed: speed

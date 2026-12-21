@@ -315,6 +315,8 @@ A tool can return pictures beside its text (an MCP `image` block, such as a scre
 
 `--copy-session <file> --to <dir> [--id <id>] [--cwd <folder>] [--move]` copies a saved conversation, with its transcript, under a new id or for a folder that moved, with no server running.
 
+A host can go on with a turn that was cut short, with no message invented. `get_state` says what a person's Continue would take as `checkpointRecovery`: `{"version":1,"checkpoint":{"token","failedEntryID"}}` when the newest reply failed or was stopped and the conversation ends with input the model hasn't answered, else `{"version":1,"refusal"}` (`recovery_busy`, `recovery_not_failed`, `recovery_consumed`, `recovery_uncertain_tool` for a tool call with no recorded result). `recover_checkpoint` with that `token` and an `operationID` runs it. After a restart, `get_restart_recovery` offers `{"checkpoint":{"token","fence","leafID"}}` for a turn the process ending cut short (`recovery_completed` when the model had answered), and `resume_session` runs it. Each continuation's receipt (`operationID`, `token`, `sessionID`, `state`: `accepted`, `settled` or `refused`) is synced to `<id>.harness-recovery` before any model call, so a repeated request answers with it and runs nothing; `get_recovery_operation` reads it back (`receipt` is null for one never taken). `get_capabilities` says `checkpointRecovery`.
+
 A host can serve its own tools. `register_tools` takes definitions of
 `{"name", "description", "parameters"}`. When the model calls one, the engine
 writes `{"type":"tool_request","id","toolName","arguments"}` and waits for the

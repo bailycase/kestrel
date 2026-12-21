@@ -85,6 +85,12 @@ final class Transcript: @unchecked Sendable {
         }
     }
 
+    /// The newest message, as the transcript holds it.
+    func lastMessage() -> [String: Any]? {
+        guard let line = lock.withLock({ lines.last }) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
+    }
+
     /// A prompt was accepted; its message follows.
     func promiseUser() { lock.withLock { promised += 1 } }
 
