@@ -310,6 +310,16 @@ A host can also shape a run without owning the loop:
 - `set_instructions` with `text` adds the host's instructions to the system prompt of the runs that start after it.
 - `--prompts <dir>` (repeatable) makes each `*.md` file a slash command: `/name args` is replaced by the file's body, with `$1`…`$9`, `$@` and `$ARGUMENTS` filled in. `--skills <dir>` is repeatable too, and `/skill:<name>` loads a skill. `get_commands` lists both.
 - `set_tool_gate` with `enabled` (and optionally `tools`, a list of names) makes the engine ask before a tool call runs. It writes `{"type":"tool_gate_request","id","toolCallId","toolName","arguments"}` and waits for `{"type":"tool_gate_response","id","action":"allow"|"deny","reason","arguments"}`. `allow` may carry replacement arguments; `deny` gives the model the reason as the call's result. No answer within the host tool timeout denies the call.
+  With `"results":true` it also writes `tool_result_request` after each gated call (Codemode's own calls included) and the host's `tool_result_response` may change what the model reads of the result.
+- `set_settle_gate` asks the host (`settle_gate_request`) before a run settles; a `settle_gate_response` with `messages` carries the run on with them. `set_input_gate` asks (`input_gate_request`) before a prompt is taken; the answer may block it, replace its text, or add messages. No answer within the host tool timeout leaves Kestrel doing what it would alone.
+- `custom_message` posts a host message into the conversation (`display`, `content`, `customType`); `triggerTurn` starts a run with it.
+- `register_commands` lists the host's own slash commands in `get_commands`; a prompt starting with one reaches the host instead of the model. `set_hidden_tools` keeps named tools out of the next run's requests.
+- `complete` asks the thread's model for one reply outside the conversation (`prompt`, `systemPrompt`, optional `model` and `tools`), for a title or summary.
+- `set_context_trim` (or `--trim-context`) keeps old tool output out of what the model is sent: huge results are clipped, and once the context passes a share of the window the oldest results and long tool arguments are cleared in one batch, remembered beside the session. `set_compaction` with `percent` (or `--compact-at`, with `--context-window`) sets when a run compacts.
+- `set_image_describer` with `candidates` (`{provider, model}`), or `--describe-images <provider>:<model>`, sends a model that can't view images another model's description of each one; the conversation keeps the image.
+- `--read-only` offers only `read`, `search` and `read_output`, with no MCP servers, subagents or host tools.
+
+`get_capabilities` reports each of these.
 
 A tool can return pictures beside its text (an MCP `image` block, such as a screenshot). They are saved with the result, shown to the host as `image` content, and sent to the model: inside the result where the API takes that, and as a user message after the tool results where it does not.
 
