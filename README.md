@@ -204,6 +204,12 @@ accept explicitly configured tools, such as RPC host tools. Codemode starts
 a JavaScriptCore worker only when the model calls it. Neither executable
 accepts the old `--no-codemode` flag.
 
+A conversation that moved here from pi carries pi's tool calls, and the model
+copies their names. Kestrel accepts them without offering them (`Tool.alias`):
+`bash` runs as `shell`, `read`, `edit`, `write` and `grep` as the file tools
+Codemode wraps (pi's `oldText`/`newText` and `ignoreCase`/`literal` translated),
+and `find` and `ls` as shell commands. A tool with the name always wins.
+
 On the ChatGPT plan route, Codemode takes JavaScript directly through a
 Responses custom text tool. Shell and host tools still take JSON. Older sessions
 with JSON Codemode calls can be resumed alongside native script calls. The

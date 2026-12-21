@@ -137,6 +137,43 @@ public protocol Tool: Sendable {
     /// The same call, with a context that can publish output as it arrives.
     /// Tools that only produce a final result inherit the forwarding default.
     func call(arguments: JSONValue, context: ToolContext) async throws -> ToolOutput
+    /// A call by another harness's name for a job this tool does (pi's `bash` for `shell`), in this tool's own terms: the
+    /// tool that runs it and the arguments it takes. Asked only for a name no tool has, and never offered to the model: a
+    /// conversation that moved here from another harness copies that harness's names from its history.
+    func alias(_ name: String, arguments: JSONValue) -> ToolAlias?
+}
+
+/// What a call by another harness's name runs (`Tool.alias`).
+public struct ToolAlias: Sendable {
+    public var tool: any Tool
+    public var arguments: JSONValue
+
+    public init(tool: any Tool, arguments: JSONValue) {
+        self.tool = tool
+        self.arguments = arguments
+    }
+}
+
+public enum ToolAliases {
+    /// The tool that runs `call`, and the call in that tool's terms: the tool of its name, else one that takes the name
+    /// as another harness's (`Tool.alias`), with the same id. Nil when none does, or the arguments aren't JSON.
+    public static func resolve(_ call: ToolCall, in tools: [any Tool]) -> (tool: any Tool, call: ToolCall)? {
+        if let tool = tools.first(where: { $0.name == call.name }) { return (tool, call) }
+        guard let arguments = try? call.parsedArguments() else { return nil }
+        for tool in tools {
+            guard let alias = tool.alias(call.name, arguments: arguments) else { continue }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            guard let data = try? encoder.encode(alias.arguments) else { return nil }
+            return (alias.tool, ToolCall(id: call.id, name: alias.tool.name, arguments: String(decoding: data, as: UTF8.self)))
+        }
+        return nil
+    }
+
+    /// `value` as one shell word.
+    public static func shellQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
 }
 
 // A command may read or change arbitrary files. Finish earlier calls before
@@ -160,6 +197,8 @@ extension Tool {
     public var requiresExclusiveTurn: Bool { false }
 
     public func mutationKey(arguments: JSONValue) -> String? { nil }
+
+    public func alias(_ name: String, arguments: JSONValue) -> ToolAlias? { nil }
 
     public func call(arguments: JSONValue, context: ToolContext) async throws -> ToolOutput {
         try await call(arguments: arguments)

@@ -272,6 +272,25 @@ public struct EditTool: Tool {
     }
 
     public var name: String { "edit" }
+
+    /// pi's edit arguments (`oldText`, `newText`, alone or in `edits`) as this tool's.
+    static func fromPi(_ arguments: JSONValue) -> JSONValue {
+        guard case .object(var given) = arguments else { return arguments }
+        func renamed(_ fields: [String: JSONValue]) -> [String: JSONValue] {
+            var fields = fields
+            if fields["old_string"] == nil, let old = fields.removeValue(forKey: "oldText") { fields["old_string"] = old }
+            if fields["new_string"] == nil, let new = fields.removeValue(forKey: "newText") { fields["new_string"] = new }
+            return fields
+        }
+        given = renamed(given)
+        if case .array(let edits)? = given["edits"] {
+            given["edits"] = .array(edits.map { edit in
+                guard case .object(let fields) = edit else { return edit }
+                return .object(renamed(fields))
+            })
+        }
+        return .object(given)
+    }
     public func mutationKey(arguments: JSONValue) -> String? {
         arguments["path"]?.stringValue.flatMap { try? workspace.resolve($0).path }
     }
@@ -305,6 +324,8 @@ public struct EditTool: Tool {
     }
 
     public func call(arguments: JSONValue) async throws -> ToolOutput {
+        // A conversation that moved here from pi writes pi's names for the same fields.
+        let arguments = Self.fromPi(arguments)
         guard let path = arguments["path"]?.stringValue else {
             if case .array(let edits) = arguments["edits"], edits.contains(where: { $0["path"] != nil }) {
                 throw ToolError.invalidArguments("edit requires one top-level path. Group edits by file and call tools.edit({path, edits}) for each file.")
@@ -518,6 +539,26 @@ public struct SearchTool: ToolBatchWideRead {
 
     public var name: String { "search" }
     public var isMutating: Bool { false }
+
+    public func alias(_ name: String, arguments: JSONValue) -> ToolAlias? {
+        name == "grep" ? ToolAlias(tool: self, arguments: Self.fromGrep(arguments)) : nil
+    }
+
+    /// pi's `grep` arguments as this tool's: a literal pattern escaped and a case-insensitive one marked in the pattern
+    /// (Rust regex syntax, which rg speaks); its `limit` has no counterpart, as the preview is always short.
+    public static func fromGrep(_ arguments: JSONValue) -> JSONValue {
+        guard case .object(let given) = arguments else { return arguments }
+        var out: [String: JSONValue] = [:]
+        for key in ["path", "glob", "context"] { out[key] = given[key] }
+        if var pattern = given["pattern"]?.stringValue {
+            if given["literal"]?.boolValue == true {
+                pattern = String(pattern.flatMap { "\\.+*?()|[]{}^$#&-~".contains($0) ? ["\\", $0] : [$0] })
+            }
+            if given["ignoreCase"]?.boolValue == true { pattern = "(?i)" + pattern }
+            out["pattern"] = .string(pattern)
+        }
+        return .object(out)
+    }
     public var description: String {
         "Search file contents with a regular expression. Reports matching line counts and a preview of up to 20 lines, including context. Use a narrow pattern."
     }

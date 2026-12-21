@@ -25,6 +25,19 @@ public struct CodemodeTool: Tool, ScriptInputTool {
 
     public let name = "codemode"
     public let requiresExclusiveTurn = true
+
+    /// pi's file tools, which Kestrel offers only inside scripts: `read`, `edit` and `write` as they are (`EditTool` takes
+    /// pi's field names), and `grep` as `search`.
+    public func alias(_ name: String, arguments: JSONValue) -> ToolAlias? {
+        switch name {
+        case "read", "edit", "write":
+            return tools[name].map { ToolAlias(tool: $0, arguments: arguments) }
+        case "grep":
+            return tools["search"].map { ToolAlias(tool: $0, arguments: SearchTool.fromGrep(arguments)) }
+        default:
+            return nil
+        }
+    }
     public var description: String {
         let signatures = [
             "read": "read({path, from?, offset?, limit?}) — start at first line containing literal from (80 lines by default) or 1-based offset. Use from to jump straight to a definition.",

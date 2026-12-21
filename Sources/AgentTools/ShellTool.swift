@@ -325,6 +325,31 @@ public struct ShellTool: ToolBatchBarrier {
 
     public var name: String { "shell" }
     public func mutationKey(arguments: JSONValue) -> String? { "shell" }
+
+    /// pi's `bash` (the same arguments), and its `find` and `ls`, which Kestrel does with a command.
+    public func alias(_ name: String, arguments: JSONValue) -> ToolAlias? {
+        let q = ToolAliases.shellQuoted
+        func limit(_ fallback: Int) -> Int { min(max(arguments["limit"]?.intValue ?? fallback, 1), 100_000) }
+        let command: String
+        switch name {
+        case "bash":
+            return ToolAlias(tool: self, arguments: arguments)
+        case "find":
+            // pi's find: files whose path matches a glob, relative to the folder searched, .gitignore respected.
+            guard let pattern = arguments["pattern"]?.stringValue, !pattern.isEmpty else { return nil }
+            let path = arguments["path"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? "."
+            command = "cd -- \(q(path)) && { if command -v rg >/dev/null 2>&1; then rg --files --hidden --glob '!.git' --glob \(q(pattern)); "
+                + "else find . -name \(q(pattern)) -not -path '*/.git/*' | sed 's|^\\./||'; fi; } | head -n \(limit(1000))"
+        case "ls":
+            // pi's ls: the folder's entries, dotfiles too, a folder with a trailing slash.
+            let path = arguments["path"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? "."
+            command = "entries=$(ls -1Ap -- \(q(path))) && if [ -n \"$entries\" ]; then printf '%s\\n' \"$entries\" | head -n \(limit(500)); "
+                + "else echo '(empty directory)'; fi"
+        default:
+            return nil
+        }
+        return ToolAlias(tool: self, arguments: ["command": .string(command)])
+    }
     public var description: String {
         "Run a shell command in the working directory. Returns the exit code and combined output."
     }

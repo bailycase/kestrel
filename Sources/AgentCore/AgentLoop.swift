@@ -610,6 +610,10 @@ public enum AgentLoop {
             stats.toolCalls += turn.toolCalls.count
             if turn.toolCalls.count > 1 { stats.batchedTurns += 1 }
             let calls = turn.toolCalls
+            // Each call as the tool that runs it takes it: a name another harness gave the job resolved (`ToolAliases`). The
+            // model's own call names its result.
+            let resolved = calls.map { ToolAliases.resolve($0, in: tools) }
+            let dispatched = zip(calls, resolved).map { call, resolved in resolved?.call ?? call }
             if !calls.isEmpty { config.tracePhase?(.tools) }
             let toolStart = clock.now
             var outputs = [ToolMessage?](repeating: nil, count: calls.count)
@@ -618,7 +622,7 @@ public enum AgentLoop {
             if calls.count == 1 {
                 phases.append(0..<1)
             } else if !calls.isEmpty {
-                let batchTools = calls.map { call in tools.first { $0.name == call.name } }
+                let batchTools = resolved.map { $0?.tool }
                 for index in calls.indices where batchTools[index]?.requiresExclusiveTurn == true {
                     let call = calls[index]
                     let message = toolMessage(for: call, output: .error("Error: Call \(call.name) alone in a turn."), config: config, codemodePaging: codemodePaging)
@@ -671,12 +675,12 @@ public enum AgentLoop {
             for phase in phases {
                 var byKey: [LaneKey: [ScheduledCall]] = [:]
                 for index in phase where outputs[index] == nil {
-                    let call = calls[index]
+                    let call = dispatched[index]
                     // Reuse parsed arguments in dispatch. A single-call phase only
                     // needs a key when collecting benchmark traces.
                     var arguments: JSONValue?
                     var target: String?
-                    if (phase.count > 1 || traceTools), let tool = tools.first(where: { $0.name == call.name }),
+                    if (phase.count > 1 || traceTools), let tool = resolved[index]?.tool,
                        let decoded = try? call.parsedArguments() {
                         arguments = decoded
                         target = tool.mutationKey(arguments: decoded)
@@ -706,13 +710,14 @@ public enum AgentLoop {
                         emit(.toolStarted(call))
                         traceTool?(index, call.name)
                         let started = traceTools ? clock.now : nil
-                        result = await perform(call, arguments: arguments, tools: tools, gate: config.toolGate, trimsContext: config.contextTrim != nil,
+                        result = await perform(dispatched[index], tool: resolved[index]?.tool, arguments: arguments, tools: tools, gate: config.toolGate, trimsContext: config.contextTrim != nil,
                                                parallelLanes: parallelLanes, streamsToolOutput: streamsToolOutput,
                                                emit: emit)
                         duration = started.map { clock.now - $0 }
                         traceTool?(index, nil)
                     }
-                    let message = toolMessage(for: call, output: result.0, config: config, codemodePaging: codemodePaging)
+                    let message = toolMessage(for: call, output: result.0, config: config, codemodePaging: codemodePaging,
+                                              runBy: dispatched[index].name)
                     // Persist each result before starting the next mutation on this key.
                     emit(.toolFinished(message))
                     return (index, message, result.1, duration)
@@ -838,6 +843,7 @@ public enum AgentLoop {
 
     private static func perform(
         _ call: ToolCall,
+        tool: (any Tool)?,
         arguments: JSONValue?,
         tools: [any Tool],
         gate: ToolGate? = nil,
@@ -846,7 +852,7 @@ public enum AgentLoop {
         streamsToolOutput: Bool,
         emit: @escaping @Sendable (AgentEvent) -> Void
     ) async -> (ToolOutput, RunStats.ToolOutcome.Status) {
-        guard let tool = tools.first(where: { $0.name == call.name }) else {
+        guard let tool else {
             let available = tools.map(\.name).joined(separator: ", ")
             return (.error("Error: no tool named \(call.name). Available tools: \(available)"), .unknownTool)
         }
@@ -929,10 +935,11 @@ public enum AgentLoop {
         }
     }
 
-    private static func toolMessage(for call: ToolCall, output: ToolOutput, config: AgentConfig, codemodePaging: Bool) -> ToolMessage {
+    private static func toolMessage(for call: ToolCall, output: ToolOutput, config: AgentConfig, codemodePaging: Bool,
+                                    runBy tool: String? = nil) -> ToolMessage {
         let content = output.content
         let preview: String
-        if call.name == "shell", output.isError, codemodePaging, content.utf8.count <= config.outputLimitBytes,
+        if (tool ?? call.name) == "shell", output.isError, codemodePaging, content.utf8.count <= config.outputLimitBytes,
            let store = config.outputStore, let compact = pagedUsage(content, store: store) {
             preview = compact
         } else {
