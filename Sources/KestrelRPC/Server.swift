@@ -776,6 +776,8 @@ struct Launch {
     var subagents = false
     var noBuiltins = false
     var noTools = false
+    /// `--read-only`: reading and searching files only. No shell, edits, subagents, MCP servers or host tools.
+    var readOnly = false
     var skillsDirectories: [URL] = []
     var promptDirectories: [URL] = []
     var mcpCommands: [String] = []
@@ -820,6 +822,7 @@ struct Launch {
             case "--no-session": noSession = true
             case "--no-tools": launch.noTools = true; launch.noBuiltins = true
             case "--no-builtin-tools": launch.noBuiltins = true
+            case "--read-only": launch.readOnly = true
             case "--no-skills": noSkills = true
             case "--model":
                 guard let model = next("--model"), !model.isEmpty else { optionError("missing model") }
@@ -874,7 +877,7 @@ struct Launch {
         }
         if noSession { launch.sessionDirectory = nil }
         if noSkills || launch.noTools { launch.skillsDirectories = [] }
-        if launch.noBuiltins { launch.subagents = false; launch.mcpCommands = [] }
+        if launch.noBuiltins || launch.readOnly { launch.subagents = false; launch.mcpCommands = [] }
         if let speed = launch.speed, !ServiceTierSetting.tiers.contains(speed) {
             optionError("--speed takes standard or fast")
         }
@@ -1093,7 +1096,9 @@ public enum KestrelServer {
         let stop = StopFlag()
         let skills = SkillCatalog.discover(in: launch.skillsDirectories)
         let toolOutputs = ToolOutputStore.standard
-        var tools: [any Tool] = launch.noBuiltins ? [] : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+        var tools: [any Tool] = launch.noBuiltins ? []
+            : launch.readOnly ? DefaultTools.readOnly(workspace: workspace, shouldStop: { stop.isStopped })
+            : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
         if !skills.isEmpty {
             tools.append(SkillTool(skills: skills))
         }
@@ -1167,7 +1172,8 @@ public enum KestrelServer {
         }
         let contextWindow = ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000
         let compactAfter = launch.compactAfter ?? (contextWindow * 3 / 4)
-        let basePrompt = [launch.systemPrompt ?? (launch.noBuiltins ? "" : DefaultTools.codingSystemPrompt), launch.appendedPrompt ?? "", SkillCatalog.promptSection(skills)]
+        let builtinPrompt = launch.noBuiltins ? "" : launch.readOnly ? DefaultTools.readOnlySystemPrompt : DefaultTools.codingSystemPrompt
+        let basePrompt = [launch.systemPrompt ?? builtinPrompt, launch.appendedPrompt ?? "", SkillCatalog.promptSection(skills)]
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
         let thread = AgentThread(
@@ -1197,7 +1203,7 @@ public enum KestrelServer {
             providerID: launch.providerID ?? "deepseek",
             providerLabel: launch.providerLabel ?? launch.providerID ?? "deepseek",
             useAnthropicHelper: launch.useAnthropicHelper,
-            allowHostTools: !launch.noTools,
+            allowHostTools: !launch.noTools && !launch.readOnly,
             commands: Commands(skills: skills, templates: Commands.templates(in: launch.promptDirectories)),
             sessionID: launch.sessionID,
             sessionFile: sessionFile,

@@ -383,6 +383,17 @@ public enum DefaultTools {
         #endif
     }
 
+    /// What a read-only session (`--read-only`, a host's side question) is told about its tools.
+    public static let readOnlySystemPrompt = """
+        You are answering questions about the current directory, read-only.
+        You can read and search files. You can't change anything, run commands or use other tools: say what you would do instead.
+        """
+
+    /// The tools of a read-only session: reading and searching files, never writing them or running anything.
+    public static func readOnly(workspace: Workspace, shouldStop: @escaping @Sendable () -> Bool = { false }) -> [any Tool] {
+        [ReadTool(workspace: workspace), SearchTool(workspace: workspace, shouldStop: shouldStop)]
+    }
+
     /// The built-in model-facing tools for the standalone coding agent.
     public static func coding(
         workspace: Workspace,

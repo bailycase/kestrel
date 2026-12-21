@@ -45,7 +45,7 @@ Run `kestrel providers --json` before creating a thread. The versioned `provider
 
 For live discovery, run `kestrel models ID --json` with `openai` (ChatGPT), `anthropic`, `openai-api`, `deepseek`, `kimi`, or a custom endpoint ID. For a custom catalog, set `HARNESS_BASE_URL` and `HARNESS_API_KEY` in that process. This command returns `{"version":1,"provider":"partner","models":[{"id":"org/model"}]}`. Compatible endpoints must support `GET /models` relative to their configured API root. If discovery is unavailable, allow manual model entry. Anthropic JSON discovery follows inference: it needs a nonempty `ANTHROPIC_API_KEY`. Supply a project-enabled Gemini model ID directly.
 
-Start `harness-rpc --provider ID --model MODEL` per thread. Model IDs are opaque; pass the provider separately. Use `--no-tools` for metadata-only clients or `--no-builtin-tools` for a host-supplied tool set.
+Start `harness-rpc --provider ID --model MODEL` per thread. Model IDs are opaque; pass the provider separately. Use `--no-tools` for metadata-only clients or `--no-builtin-tools` for a host-supplied tool set. `--read-only` keeps only reading and searching files: no shell, edits, subagents, MCP servers or host tools, as for a side question about a conversation.
 
 Kestrel uses [OpenAI's official open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source)
 and sends requests directly to the Responses API with server-side response
