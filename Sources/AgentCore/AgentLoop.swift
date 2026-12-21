@@ -818,6 +818,7 @@ public enum AgentLoop {
             emit(.toolOutput(callID: call.id, chunk: chunk))
         } : .silent
         context.parallelLanes = parallelLanes
+        context.callID = call.id
         do {
             var arguments = try arguments ?? call.parsedArguments()
             if let gate {

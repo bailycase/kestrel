@@ -52,6 +52,8 @@ public struct ToolContext: Sendable {
     package private(set) var outputSink: (@Sendable (String) -> Void)?
     // Number of independent lanes that may be running alongside this call, including its own.
     package var parallelLanes = 1
+    /// The id of the model's tool call this is, when the loop runs it: a host ties what the call does to its row.
+    public internal(set) var callID: String?
 
     public init(emitOutput: @escaping @Sendable (String) -> Void) {
         self.outputSink = emitOutput

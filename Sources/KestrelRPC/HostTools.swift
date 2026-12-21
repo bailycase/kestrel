@@ -35,10 +35,13 @@ final class HostToolBridge: @unchecked Sendable {
     func request(
         tool: String,
         arguments: JSONValue,
+        callID: String? = nil,
         onOutput: @escaping @Sendable (String) -> Void = { _ in }
     ) async -> ToolOutput {
         let id = nextID()
-        let event: [String: Any] = ["type": "tool_request", "id": id, "toolName": tool, "arguments": jsonObject(arguments)]
+        var event: [String: Any] = ["type": "tool_request", "id": id, "toolName": tool, "arguments": jsonObject(arguments)]
+        // The model's call this answers, so the host can tie what it starts to that call's row.
+        if let callID { event["toolCallId"] = callID }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.withLock { pending[id] = Pending(continuation: continuation, output: onOutput) }
@@ -153,7 +156,7 @@ struct HostTool: Tool {
     }
 
     func call(arguments: JSONValue, context: ToolContext) async throws -> ToolOutput {
-        await bridge.request(tool: name, arguments: arguments, onOutput: context.emitOutput)
+        await bridge.request(tool: name, arguments: arguments, callID: context.callID, onOutput: context.emitOutput)
     }
 }
 

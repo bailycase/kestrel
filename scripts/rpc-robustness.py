@@ -583,6 +583,7 @@ def check_host_tool_callbacks(binary, directory, timeout):
                 require(requests.get(timeout=timeout)[-1]["role"] == "user", "missing prompt")
                 call = wait_event(server, lambda row: row.get("type") == "tool_request")
                 key = call["id"]
+                require(call.get("toolCallId") == "fixture-single", f"request names no model call: {call}")
                 partial = "working\né 🎈"
                 server.send_raw(json.dumps({"type": "tool_output", "id": key, "chunk": partial}))
                 require(server.wait_responses([key])[key]["success"], "chunk refused")
