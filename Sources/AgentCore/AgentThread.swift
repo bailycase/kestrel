@@ -105,6 +105,8 @@ public final class AgentThread: @unchecked Sendable {
     private var steeringQueue: [String] = []
     /// Prompts that get a run of their own after the current one settles.
     private var followUpQueue: [String] = []
+    /// Context added while a run was in flight (`addContext`), appended when it settles.
+    private var contextQueue: [String] = []
     /// The live stream of the run in flight, so input from another task can report
     /// a queue change to whoever is watching it.
     private var sink: AsyncStream<ThreadEvent>.Continuation?
@@ -118,6 +120,7 @@ public final class AgentThread: @unchecked Sendable {
     private var tools: [any Tool]
     private var systemPrompt: String
     private var toolGate: ToolGate?
+    private var requestGate: (@Sendable () async -> Void)?
     private let maxTurns: Int
     private let compaction: CompactionPolicy?
     private let outputStore: ToolOutputStore?
@@ -178,6 +181,32 @@ public final class AgentThread: @unchecked Sendable {
         lock.lock()
         toolGate = gate
         lock.unlock()
+    }
+
+    /// What each run awaits before every model request (`AgentConfig.beforeRequest`); nil waits for nothing.
+    public func setRequestGate(_ gate: (@Sendable () async -> Void)?) {
+        lock.lock()
+        requestGate = gate
+        lock.unlock()
+    }
+
+    /// Whether input waits for the run in flight: steering or a follow-up.
+    public var hasPendingInput: Bool {
+        lock.withLock { !steeringQueue.isEmpty || !followUpQueue.isEmpty }
+    }
+
+    /// Adds `text` to the model's context without starting a run: at once while idle, else when the run in flight settles,
+    /// so it never makes that run take another turn. Saved like any message.
+    public func addContext(_ text: String) {
+        lock.lock()
+        if running {
+            contextQueue.append(text)
+            lock.unlock()
+            return
+        }
+        history.append(.user(text))
+        lock.unlock()
+        try? session?.append([.user(text)])
     }
 
     public func currentTools() -> [any Tool] {
@@ -371,6 +400,7 @@ public final class AgentThread: @unchecked Sendable {
                             outputStore: outputStore
                         )
                         config.toolGate = toolGate
+                        config.beforeRequest = requestGate
                         return (history, config, self.tools, appendOnlyProvider)
                     }
                     let run = AgentLoop.start(
@@ -549,6 +579,10 @@ public final class AgentThread: @unchecked Sendable {
     private func advanceOrSettle(to continuation: AsyncStream<ThreadEvent>.Continuation) -> Message? {
         lock.lock()
         activeRun = nil
+        let context = contextQueue.map(Message.user)
+        contextQueue.removeAll()
+        history.append(contentsOf: context)
+        if !context.isEmpty { try? session?.append(context) }
         if !stopRequested, !followUpQueue.isEmpty || !steeringQueue.isEmpty {
             // A steer that arrived after the last turn can start a new run.
             let next = Message.user(followUpQueue.isEmpty ? steeringQueue.removeFirst() : followUpQueue.removeFirst())

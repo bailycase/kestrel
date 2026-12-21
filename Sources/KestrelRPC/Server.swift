@@ -62,6 +62,12 @@ struct Server {
     let maxOutput: Int
     /// Nil where the provider has no speeds.
     let speed: ServiceTierSetting?
+    /// A helper's pause (`--child`); nil for any other launch.
+    var pause: ChildMode.Pause? = nil
+    /// The tools a helper was asked for and has, as it was asked for them; reported once at start.
+    var childTools: [String]? = nil
+    /// Messages a host added that the thread shows as notes, not as what the user said (`add_message`).
+    var hidden = HiddenInputs()
 
     private let catalogRequests = DispatchGroup()
 
@@ -71,6 +77,13 @@ struct Server {
             gate.failAll("the host disconnected")
             // One-shot clients may close stdin immediately after a catalog query.
             _ = catalogRequests.wait(timeout: .now() + 30)
+        }
+        if let childTools {
+            // What a helper's parent checks it has, as a pi helper reports it.
+            let report = (try? JSONSerialization.data(withJSONObject: ["shepherdChildTools": childTools]))
+                .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+            out.object(["type": "extension_ui_request", "id": UUID().uuidString.lowercased(), "method": "notify",
+                        "message": report, "notifyType": "info"])
         }
         #if compiler(>=6.2) && os(macOS)
         if #available(macOS 26.0, *), let input = fdopen(STDIN_FILENO, "r") {
@@ -170,7 +183,7 @@ struct Server {
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
-                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "hostTools": allowHostTools, "addMessage": true, "child": pause != nil, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -207,6 +220,9 @@ struct Server {
             thread.setSystemPrompt(text.isEmpty ? basePrompt : basePrompt + "\n\n" + text)
             respond(id: id, command: "set_instructions")
             return
+        case "add_message":
+            addMessage(raw, id: id)
+            return
         case "tool_response":
             // Reuse the validated object; host results can be large.
             let flag = raw["isError"] as? NSNumber
@@ -227,6 +243,12 @@ struct Server {
 
         switch command {
         case .prompt(let typed, let behavior, let images):
+            // A helper's parent pauses it before its next model request, or lets it go on, whatever it is doing.
+            if let pause, typed == ChildMode.pauseCommand || typed == ChildMode.continueCommand {
+                if typed == ChildMode.pauseCommand { pause.pause() } else { pause.resume() }
+                respond(id: id, command: "prompt", data: ["disposition": "command"])
+                return
+            }
             let message = commands.expand(typed)
             let attachments = (images ?? []).map {
                 ImageAttachment(data: $0.data, mimeType: $0.mimeType)
@@ -259,6 +281,8 @@ struct Server {
             runPrompt(message, images: attachments)
         case .abort:
             thread.abort()
+            // A paused run is held before its next request; it ends instead.
+            pause?.resume()
             // A host tool may still be waiting for its answer; release it so the
             // run can settle instead of sitting until the timeout.
             bridge.failAll("the run was aborted", notify: "aborted")
@@ -497,10 +521,13 @@ struct Server {
                     break
                 case .userMessage(let message):
                     let time = transcript.stamp()
-                    let user: [String: Any]
+                    var user: [String: Any]
                     switch message {
                     case .userImages(let text, let images): user = Transcript.user(text, images: images, at: time)
-                    case .user(let text): user = Transcript.user(text, at: time)
+                    case .user(let text):
+                        // A host's note that started or steered this run reads as the note it is.
+                        if var note = hidden.take(text) { note["timestamp"] = time; user = note }
+                        else { user = Transcript.user(text, at: time) }
                     default: continue
                     }
                     closeTurn()
@@ -610,6 +637,44 @@ struct Server {
                 }
             }
         }
+    }
+
+    // MARK: - Notes a host adds
+
+    /// `add_message`: words a host adds to the conversation as a note of its own (`customType`), which the model reads as
+    /// the user's and the thread shows only when `display` is true. With `triggerTurn` it gets a reply: it starts a run
+    /// while idle, or is delivered into the run in flight (`deliverAs` steer) or after it (followUp, the default). Without
+    /// it, it joins the context and starts nothing: at once while idle, else when the run in flight settles.
+    private func addMessage(_ raw: [String: Any], id: String?) {
+        guard let text = raw["message"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            respond(id: id, command: "add_message", success: false, error: "message is required")
+            return
+        }
+        let display = (raw["display"] as? NSNumber)?.boolValue ?? false
+        let triggerTurn = (raw["triggerTurn"] as? NSNumber)?.boolValue ?? false
+        var note: [String: Any] = ["role": "custom", "customType": raw["customType"] as? String ?? "note",
+                                   "content": text, "display": display]
+        if let details = raw["details"], JSONSerialization.isValidJSONObject(["details": details]) { note["details"] = details }
+        guard triggerTurn else {
+            thread.addContext(text)
+            note["timestamp"] = transcript.stamp()
+            transcript.append(note)
+            out.object(["type": "message_start", "message": note])
+            out.object(["type": "message_end", "message": note])
+            respond(id: id, command: "add_message", data: ["disposition": "context"])
+            return
+        }
+        hidden.add(text, note)
+        if thread.isRunning {
+            let steer = raw["deliverAs"] as? String == "steer"
+            let accepted = steer ? thread.steer(text) : thread.enqueue(text)
+            if !accepted { hidden.drop(text) }
+            respond(id: id, command: "add_message", success: accepted,
+                    data: accepted ? ["disposition": steer ? "steered" : "queued"] : nil, error: accepted ? nil : "no run in flight")
+            return
+        }
+        respond(id: id, command: "add_message", data: ["disposition": "started"])
+        runPrompt(text)
     }
 
     // MARK: - Payloads
@@ -774,6 +839,12 @@ struct Launch {
     /// A host's own instructions, after the built-in or replaced prompt.
     var appendedPrompt: String?
     var subagents = false
+    /// A helper another agent runs (`ChildMode`).
+    var child = false
+    /// The built-in tools to offer, by name (`ChildMode.tools`); nil offers the usual set.
+    var toolNames: [String]?
+    /// Messages a new session starts with (`WireMessages`), one JSON message per line.
+    var seedMessages: URL?
     var noBuiltins = false
     var noTools = false
     var skillsDirectories: [URL] = []
@@ -853,6 +924,13 @@ struct Launch {
                 guard let file = next("--append-system-prompt-file"), let text = try? String(contentsOfFile: file, encoding: .utf8) else { optionError("cannot read appended system prompt file") }
                 launch.appendedPrompt = text
             case "--subagents": launch.subagents = true
+            case "--child": launch.child = true
+            case "--tools":
+                if let raw = next("--tools") {
+                    launch.toolNames = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                }
+            case "--seed-messages":
+                if let raw = next("--seed-messages") { launch.seedMessages = URL(fileURLWithPath: raw) }
             case "--no-codemode":
                 FileHandle.standardError.write(Data("harness-rpc: --no-codemode has been removed; Codemode is always available on macOS\n".utf8))
                 exit(2)
@@ -1063,6 +1141,11 @@ public enum KestrelServer {
         do {
             session = try launch.sessionDirectory.map { directory in
                 let url = try SessionStore.path(in: directory, id: launch.sessionID)
+                // A new session that starts from a copy of another conversation: write it, then open the session as saved.
+                if let seed = launch.seedMessages, (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0 == 0 {
+                    let messages = WireMessages.read((try? Data(contentsOf: seed)) ?? Data())
+                    try SessionStore(url: url, id: launch.sessionID, workingDirectory: launch.cwd).append(messages)
+                }
                 return try SessionStore(url: url, id: launch.sessionID, workingDirectory: launch.cwd)
             }
         } catch {
@@ -1093,7 +1176,17 @@ public enum KestrelServer {
         let stop = StopFlag()
         let skills = SkillCatalog.discover(in: launch.skillsDirectories)
         let toolOutputs = ToolOutputStore.standard
-        var tools: [any Tool] = launch.noBuiltins ? [] : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+        var tools: [any Tool] = launch.noBuiltins ? []
+            : launch.toolNames.map { ChildMode.tools(named: $0, workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped }) }
+            ?? DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+        // A helper's own tools: its parent's channel, and a wait that hears the parent while it waits on a job.
+        let pendingInput = PendingInput()
+        if launch.child {
+            if launch.toolNames?.contains(ChildMode.parentMessage) ?? true { tools.append(ParentMessageTool()) }
+            if tools.contains(where: { $0.name == "shell" }), launch.toolNames?.contains(ChildMode.waitTool) ?? true {
+                tools.append(WaitTool(cwd: launch.cwd, pending: { pendingInput.value }))
+            }
+        }
         if !skills.isEmpty {
             tools.append(SkillTool(skills: skills))
         }
@@ -1184,6 +1277,10 @@ public enum KestrelServer {
             stopFlag: stop
         )
 
+        pendingInput.thread = thread
+        let pause = launch.child ? ChildMode.Pause() : nil
+        if let pause { thread.setRequestGate { await pause.wait() } }
+        if tools.contains(where: { $0.name == ChildMode.waitTool }) { thread.setToolGate(ChildMode.sleepGate) }
         let out = Output()
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
@@ -1203,8 +1300,41 @@ public enum KestrelServer {
             sessionFile: sessionFile,
             contextWindow: ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000,
             maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000,
-            speed: speed
+            speed: speed,
+            pause: pause,
+            childTools: launch.child ? ChildMode.available(launch.toolNames ?? tools.map(\.name), tools: tools) : nil
         ).run()
         exit(0)
+    }
+}
+
+/// Whether a message from the host waits for the thread: what a helper's `wait` listens for.
+final class PendingInput: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var owner: AgentThread?
+    var thread: AgentThread? {
+        get { lock.withLock { owner } }
+        set { lock.withLock { owner = newValue } }
+    }
+    var value: Bool { thread?.hasPendingInput ?? false }
+}
+
+/// The notes a host added that are yet to reach the conversation (`add_message`), by their words, so the run that
+/// delivers one transcribes it as the note and not as the user's message.
+final class HiddenInputs: @unchecked Sendable {
+    private let lock = NSLock()
+    private var notes: [String: [[String: Any]]] = [:]
+
+    func add(_ text: String, _ note: [String: Any]) { lock.withLock { notes[text, default: []].append(note) } }
+
+    func drop(_ text: String) { _ = take(text) }
+
+    func take(_ text: String) -> [String: Any]? {
+        lock.withLock {
+            guard var waiting = notes[text], !waiting.isEmpty else { return nil }
+            let first = waiting.removeFirst()
+            notes[text] = waiting.isEmpty ? nil : waiting
+            return first
+        }
     }
 }

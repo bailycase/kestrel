@@ -23,6 +23,8 @@ public struct AgentConfig: Sendable {
     public var outputLimitBytes: Int
     /// Asked before each tool call runs; nil runs every call.
     public var toolGate: ToolGate?
+    /// Awaited before each model request: a host holds the run here while it is paused. Nil never waits.
+    public var beforeRequest: (@Sendable () async -> Void)?
     package var streamsToolOutput = true
     package var recordTurnTimings = false
     // Called for each actual summary request, even if its result is discarded.
@@ -372,6 +374,13 @@ public enum AgentLoop {
             if Task.isCancelled || shouldStop() {
                 failure = .cancelled
                 break
+            }
+            if let gate = config.beforeRequest {
+                await gate()
+                if Task.isCancelled || shouldStop() {
+                    failure = .cancelled
+                    break
+                }
             }
             stats.turns += 1
             let modelBefore = stats.providerDuration

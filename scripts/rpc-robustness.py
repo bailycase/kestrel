@@ -406,6 +406,87 @@ def check_live_tool_arguments(binary, directory, timeout):
             stub.shutdown()
 
 
+def check_child_mode(binary, directory, timeout):
+    """A helper reports its tools, asks its parent, refuses long sleeps, pauses, takes notes and starts from a seed."""
+    calls = [("shepherd_parent_message", {"message": "Which file?", "needsReply": True, "options": ["a", "b"], "short": "which  file"}),
+             ("shell", {"command": "sleep 120"})]
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            names = {t["function"]["name"] for t in request.get("tools", [])}
+            done = sum(m["role"] == "tool" for m in request["messages"])
+            if done < len(calls):
+                name, args = calls[done]
+                delta = {"tool_calls": [{"index": 0, "id": f"call{done}", "function": {"name": name, "arguments": json.dumps(args)}}]}
+                finish = "tool_calls"
+            else:
+                delta, finish = {"content": "tools: " + ",".join(sorted(names))}, "stop"
+            body = f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}]})}\n\ndata: [DONE]\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with tempfile.TemporaryDirectory(dir=directory) as workspace, ThreadingHTTPServer(("127.0.0.1", 0), Model) as stub:
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        endpoint = ["--api-key", "fixture", "--base-url", f"http://127.0.0.1:{stub.server_port}"]
+        server = Server(binary, directory, timeout, args=["--session-id", "child-mode", "--cwd", workspace, "--child",
+                        "--tools", "read,grep,bash,shepherd_parent_message,wait,nonesuch", *endpoint])
+        try:
+            report = server.events.get(timeout=timeout)
+            require(report.get("type") == "extension_ui_request" and report.get("method") == "notify", f"no tool report first: {report}")
+            require(json.loads(report["message"]) == {"shepherdChildTools": ["read", "grep", "bash", "shepherd_parent_message", "wait"]},
+                    f"wrong tool report: {report['message']}")
+            capabilities = server.call({"type": "get_capabilities"})["data"]
+            require(capabilities.get("child") is True and capabilities.get("addMessage") is True, f"capabilities: {capabilities}")
+            require(server.call({"type": "prompt", "message": "start"})["success"], "prompt refused")
+            ends, answer = {}, None
+            deadline = time.monotonic() + timeout
+            while True:
+                event = server.events.get(timeout=max(0, deadline - time.monotonic()))
+                require(event is not STOP, "RPC process exited")
+                if event["type"] == "tool_execution_end":
+                    ends[event["toolName"]] = event
+                if event["type"] == "message_end" and event["message"].get("role") == "assistant" and event["message"].get("stopReason") == "stop":
+                    answer = "".join(p.get("text", "") for p in event["message"]["content"])
+                if event["type"] == "agent_settled":
+                    break
+            asked = json.loads(ends["shepherd_parent_message"]["result"]["content"][0]["text"])
+            require(asked == {"shepherdParentMessage": "Which file?", "needsReply": True, "options": ["a", "b"], "short": "which file"},
+                    f"question record: {asked}")
+            refused = ends["shell"]["result"]["content"][0]["text"]
+            require(ends["shell"]["isError"] and "sleeps for a minute or more" in refused, f"long sleep ran: {refused}")
+            require(answer == "tools: read,read_output,search,shell,shepherd_parent_message,wait", f"offered tools: {answer}")
+            paused = server.call({"type": "prompt", "message": "/shepherd-child-pause", "streamingBehavior": "steer"})
+            require(paused.get("success") and paused["data"]["disposition"] == "command", f"pause: {paused}")
+            require(server.call({"type": "prompt", "message": "/shepherd-child-continue"})["success"], "continue refused")
+            noted = server.call({"type": "add_message", "message": "a quiet note", "customType": "shepherd-child", "triggerTurn": False})
+            require(noted.get("data", {}).get("disposition") == "context", f"note: {noted}")
+            messages = server.call({"type": "get_messages"})["data"]["messages"]
+            note = messages[-1]
+            require(note.get("role") == "custom" and note.get("display") is False and note.get("content") == "a quiet note", f"note row: {note}")
+        finally:
+            server.close()
+        seed = os.path.join(workspace, "seed.jsonl")
+        with open(seed, "w") as handle:
+            for message in [{"role": "user", "content": [{"type": "text", "text": "seeded question"}]},
+                            {"role": "assistant", "content": [{"type": "text", "text": "seeded answer"}], "stopReason": "stop"},
+                            {"role": "assistant", "content": [{"type": "toolCall", "id": "open", "name": "read", "arguments": {}}], "stopReason": "toolUse"}]:
+                handle.write(json.dumps(message) + "\n")
+        server = Server(binary, directory, timeout, args=["--session-id", "child-seeded", "--cwd", workspace, "--seed-messages", seed, *endpoint])
+        try:
+            texts = ["".join(p.get("text", "") for p in m.get("content", [])) for m in server.call({"type": "get_messages"})["data"]["messages"]]
+            require(texts == ["seeded question", "seeded answer"], f"seeded transcript: {texts}")
+        finally:
+            server.close()
+            stub.shutdown()
+
+
 def check_shell_has_private_input(binary, directory, timeout):
     results = queue.Queue()
 
@@ -1387,6 +1468,7 @@ def main(argv=None):
                  ("return the complete saved history in one RPC response", check_saved_history_response),
                  ("return current arguments in all tool events when IDs repeat", check_live_tool_arguments),
                  ("give shell tools EOF without closing RPC input", check_shell_has_private_input),
+                 ("run as a helper: report tools, ask the parent, refuse long sleeps, pause, take notes, start seeded", check_child_mode),
                  ("forward host progress and replies; expire unanswered callbacks", check_host_tool_callbacks),
                  ("carry a host tool's pictures and tell the host when its call is aborted", check_host_tool_blocks_and_cancel),
                  ("native session restart after an interrupted tool batch", check_session_recovery),
