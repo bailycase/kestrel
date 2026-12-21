@@ -154,7 +154,13 @@ package struct AnthropicCredentialHelper: Sendable {
     /// `Process` starts its child in a process group of its own, which a terminal refuses input.
     /// Returns only when the helper could not be started.
     package func interactive(_ word: String) -> AnthropicError {
-        let arguments = [executable.path, word].map { strdup($0) } + [nil]
+        let strings = [executable.path, word]
+        var arguments = strings.map { strdup($0) }
+        defer { for argument in arguments { free(argument) } }
+        guard arguments.allSatisfy({ $0 != nil }) else {
+            return AnthropicError("Could not prepare the Anthropic credential helper arguments")
+        }
+        arguments.append(nil)
         execv(executable.path, arguments)
         return AnthropicError("Could not run the Anthropic credential helper")
     }
