@@ -809,6 +809,8 @@ public enum AgentLoop {
             emit(.toolOutput(callID: call.id, chunk: chunk))
         } : .silent
         context.parallelLanes = parallelLanes
+        context.gate = gate
+        context.parentCallID = call.id
         do {
             var arguments = try arguments ?? call.parsedArguments()
             if let gate {
@@ -817,8 +819,21 @@ public enum AgentLoop {
                 case .deny(let reason): return (.error(reason), .error)
                 }
             }
-            let output = try await tool.call(arguments: arguments, context: context)
-            return (output, output.isError ? .error : .ok)
+            var output: ToolOutput
+            var status: RunStats.ToolOutcome.Status
+            do {
+                output = try await tool.call(arguments: arguments, context: context)
+                status = output.isError ? .error : .ok
+            } catch {
+                guard let review = gate?.review else { throw error }
+                // What the model would read of the failure is what the host reviews.
+                output = .error("Error: \(error)")
+                status = error is CancellationError ? .cancelled : .error
+                if let replaced = await review(call, arguments, output) { output = replaced }
+                return (output, status)
+            }
+            if let review = gate?.review, let replaced = await review(call, arguments, output) { output = replaced }
+            return (output, status)
         } catch {
             let status: RunStats.ToolOutcome.Status
             if case .invalidArguments? = error as? ToolError { status = .invalidArguments }

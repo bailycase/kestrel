@@ -55,6 +55,55 @@ public enum ThreadStreamingBehavior: String, Sendable {
     case queue
 }
 
+/// A message the host adds to the conversation, as a pi extension's custom message: the thread shows it as `customType`
+/// says (when `display`), and the model reads `content` as a user message when `context` is true. One the model doesn't
+/// read is the thread's alone (a hook ran, a notice).
+public struct HostMessage: Sendable, Equatable {
+    public var customType: String
+    public var content: String
+    public var display: Bool
+    public var details: JSONValue?
+    public var context: Bool
+
+    public init(customType: String, content: String, display: Bool = true, details: JSONValue? = nil, context: Bool = true) {
+        self.customType = customType
+        self.content = content
+        self.display = display
+        self.details = details
+        self.context = context
+    }
+}
+
+/// Asked before a run settles, with how it ended: messages to add, and whether the agent carries on with them instead
+/// of stopping (a goal not yet met, a hook that sends the agent back). Only a completed run carries on.
+public struct SettleGate: Sendable {
+    public enum Outcome: String, Sendable { case completed, aborted, failed }
+    public struct Decision: Sendable, Equatable {
+        public var messages: [HostMessage]
+        public var continues: Bool
+        public init(messages: [HostMessage] = [], continues: Bool = false) {
+            self.messages = messages
+            self.continues = continues
+        }
+    }
+
+    public var decide: @Sendable (Outcome) async -> Decision
+
+    public init(decide: @escaping @Sendable (Outcome) async -> Decision) { self.decide = decide }
+}
+
+/// What became of a host message (`AgentThread.post`).
+public enum HostMessageDisposition: Sendable {
+    /// The model doesn't read it: the caller shows it.
+    case shown
+    /// Added to the conversation of an idle thread, for the next run.
+    case appended
+    /// Waiting for the run in flight to take it, which emits `.hostMessage`.
+    case queued
+    /// It started a run of its own, whose events these are.
+    case started(AsyncStream<ThreadEvent>)
+}
+
 public enum ThreadError: Error, Equatable {
     /// Compaction needs a still conversation; a run in flight owns the history.
     case busy
@@ -65,6 +114,8 @@ public enum ThreadEvent: Sendable {
     case turnStarted
     /// A user message entered the conversation: the prompt that starts a run, a queued one, or a steer the loop took.
     case userMessage(Message)
+    /// A host message entered the conversation, or is shown beside it (`HostMessage.context` false).
+    case hostMessage(HostMessage)
     case textDelta(String)
     case reasoningDelta(String)
     case toolCallStarted(index: Int, id: String, name: String)
@@ -105,6 +156,14 @@ public final class AgentThread: @unchecked Sendable {
     private var steeringQueue: [String] = []
     /// Prompts that get a run of their own after the current one settles.
     private var followUpQueue: [String] = []
+    /// Host messages for the run in flight, taken with steering; `trigger` ones may start a run of their own.
+    private var hostQueue: [(message: HostMessage, trigger: Bool)] = []
+    /// What the loop's next user messages are, in the order `takeSteering` handed them over: a host message, or nil for
+    /// typed steering. The loop emits them in that order, so each is relabelled as it passes.
+    private var relabel: [HostMessage?] = []
+    private var settleGate: SettleGate?
+    /// Tools kept from the model for now (`setHiddenTools`): registered, but not offered.
+    private var hiddenTools: Set<String> = []
     /// The live stream of the run in flight, so input from another task can report
     /// a queue change to whoever is watching it.
     private var sink: AsyncStream<ThreadEvent>.Continuation?
@@ -178,6 +237,40 @@ public final class AgentThread: @unchecked Sendable {
         lock.lock()
         toolGate = gate
         lock.unlock()
+    }
+
+    /// Tools the model is not offered from the next run on, though they stay registered: a host shows a tool only while
+    /// it applies (a goal's tools while a goal runs).
+    public func setHiddenTools(_ names: Set<String>) {
+        lock.withLock {
+            hiddenTools = names
+            appendOnlyProvider = nil
+        }
+    }
+
+    /// What is asked before each run settles; nil settles every run as it ends.
+    public func setSettleGate(_ gate: SettleGate?) {
+        lock.withLock { settleGate = gate }
+    }
+
+    /// Adds a host message: shown only, added for the next run, taken by the run in flight, or, when `triggerTurn` and
+    /// the thread is idle, the start of a run.
+    public func post(_ message: HostMessage, triggerTurn: Bool = false) -> HostMessageDisposition {
+        guard message.context else { return .shown }
+        lock.lock()
+        if running {
+            hostQueue.append((message, triggerTurn))
+            lock.unlock()
+            return .queued
+        }
+        if triggerTurn, !compacting {
+            lock.unlock()
+            return .started(start([Entry(message)]))
+        }
+        history.append(.user(message.content))
+        lock.unlock()
+        try? session?.record(.userMessage(.user(message.content)))
+        return .appended
     }
 
     public func currentTools() -> [any Tool] {
@@ -329,10 +422,26 @@ public final class AgentThread: @unchecked Sendable {
         return (steeringQueue, followUpQueue)
     }
 
+    /// One message a run starts with: the person's, or a host message (shown, and in the conversation when the model
+    /// reads it).
+    struct Entry: Sendable {
+        var message: Message?
+        var host: HostMessage?
+        init(_ message: Message) { self.message = message }
+        init(_ host: HostMessage) {
+            self.host = host
+            self.message = host.context ? .user(host.content) : nil
+        }
+    }
+
     /// Runs one prompt to completion, emitting the conversation as it goes.
     /// Follow-ups queued while it runs get a run of their own inside the same
     /// stream, so `.settled` still arrives once, after the last of them.
     public func send(_ text: String, images: [ImageAttachment] = []) -> AsyncStream<ThreadEvent> {
+        start([Entry(images.isEmpty ? .user(text) : .userImages(text: text, images: images))])
+    }
+
+    private func start(_ first: [Entry]) -> AsyncStream<ThreadEvent> {
         AsyncStream { continuation in
             lock.lock()
             if running || compacting {
@@ -345,22 +454,23 @@ public final class AgentThread: @unchecked Sendable {
             runID = id
             stopRequested = false
             stopFlag.reset()
-            let firstMessage: Message = images.isEmpty
-                ? .user(text)
-                : .userImages(text: text, images: images)
-            history.append(firstMessage)
+            history.append(contentsOf: first.compactMap(\.message))
             sink = continuation
             lock.unlock()
 
             Task {
                 // One pass per prompt: the caller's, then whatever was queued while
-                // a run was in flight.
-                var prompt: Message? = firstMessage
+                // a run was in flight, or what the host carries it on with.
+                var prompt: [Entry]? = first
                 while let current = prompt {
                     continuation.yield(.runStarted)
                     continuation.yield(.turnStarted)
-                    continuation.yield(.userMessage(current))
-                    self.save(.userMessage(current), to: continuation)
+                    for entry in current {
+                        if let host = entry.host { continuation.yield(.hostMessage(host)) }
+                        else if let message = entry.message { continuation.yield(.userMessage(message)) }
+                        if let message = entry.message { self.save(.userMessage(message), to: continuation) }
+                    }
+                    var outcome = SettleGate.Outcome.completed
 
                     let (base, config, tools, scoped) = lock.withLock {
                         appendOnlyProvider = (provider as? any RunScopedChatProvider)?
@@ -371,7 +481,8 @@ public final class AgentThread: @unchecked Sendable {
                             outputStore: outputStore
                         )
                         config.toolGate = toolGate
-                        return (history, config, self.tools, appendOnlyProvider)
+                        let offered = hiddenTools.isEmpty ? self.tools : self.tools.filter { !hiddenTools.contains($0.name) }
+                        return (history, config, offered, appendOnlyProvider)
                     }
                     let run = AgentLoop.start(
                         messages: base,
@@ -410,7 +521,8 @@ public final class AgentThread: @unchecked Sendable {
                             continuation.yield(.toolOutput(callID: callID, chunk: chunk))
                         case .userMessage(let message):
                             self.record([message], usage: nil)
-                            continuation.yield(.userMessage(message))
+                            let host = lock.withLock { relabel.isEmpty ? nil : relabel.removeFirst() }
+                            continuation.yield(host.map(ThreadEvent.hostMessage) ?? .userMessage(message))
                         case .toolFinished(let message):
                             self.record([.tool(message)], usage: nil)
                             continuation.yield(.toolFinished(message))
@@ -425,13 +537,14 @@ public final class AgentThread: @unchecked Sendable {
                             continuation.yield(.sessionWriteFailed(message))
                         case .finished(let runResult):
                             self.settle(runResult, base: base)
+                            outcome = runResult.failure == nil ? .completed : runResult.failure == .cancelled ? .aborted : .failed
                             continuation.yield(.runFinished(runResult))
                             if let failure = runResult.failure {
                                 continuation.yield(.failed(failure))
                             }
                         }
                     }
-                    prompt = self.advanceOrSettle(to: continuation)
+                    prompt = await self.advanceOrSettle(to: continuation, outcome: outcome)
                 }
                 continuation.finish()
             }
@@ -441,6 +554,27 @@ public final class AgentThread: @unchecked Sendable {
                 self.abort(run: id)
             }
         }
+    }
+
+    /// One reply from the thread's model (or `model` on the same provider), outside the conversation and without tools:
+    /// what a host asks for a title or a short summary. Thinking is off.
+    /// `tools` are offered for the model to answer through (a title as a tool call is more reliable than prose); none run.
+    public func complete(prompt: String, systemPrompt: String = "", model: String? = nil,
+                         tools: [ToolDefinition] = []) async throws -> AssistantTurn {
+        let current = lock.withLock { modelID }
+        let request = ChatRequest(model: model ?? current, systemPrompt: systemPrompt, messages: [.user(prompt)], tools: tools)
+        var completed: AssistantTurn?
+        do {
+            for try await event in provider.stream(request) {
+                try Task.checkCancellation()
+                if case .done(let turn, _) = event { completed = turn; break }
+            }
+        } catch {
+            throw RunFailure(error) ?? .transport("the request failed")
+        }
+        guard let completed else { throw RunFailure.transport("the reply ended before it was complete") }
+        if completed.finishReason != .toolCalls, let failure = RunFailure(finishReason: completed.finishReason) { throw failure }
+        return completed
     }
 
     /// Replaces older model context with a summary, without dropping the transcript.
@@ -526,45 +660,108 @@ public final class AgentThread: @unchecked Sendable {
         }
     }
 
-    /// Hands the loop the input typed while it works, emptying the queue. Called
-    /// from the loop's own task between tool batches, so it never waits on the
-    /// stream's reader.
+    /// Hands the loop the input typed while it works, and the host's messages for it, emptying both queues. Called
+    /// from the loop's own task between tool batches, so it never waits on the stream's reader.
     private func takeSteering() -> [String] {
         lock.lock()
-        guard !stopRequested, !steeringQueue.isEmpty else {
+        guard !stopRequested, !steeringQueue.isEmpty || !hostQueue.isEmpty else {
             lock.unlock()
             return []
         }
-        let taken = steeringQueue
+        let hosts = hostQueue.map(\.message)
+        let taken = hosts.map(\.content) + steeringQueue
+        relabel += hosts.map(Optional.some) + steeringQueue.map { _ in nil }
+        hostQueue.removeAll()
+        let typed = !steeringQueue.isEmpty
         steeringQueue.removeAll()
         let event = ThreadEvent.queueChanged(steering: steeringQueue, followUp: followUpQueue)
         let sink = self.sink
         lock.unlock()
-        sink?.yield(event)
+        if typed { sink?.yield(event) }
         return taken
     }
 
     /// Queue selection and going idle must share a lock. Otherwise an input
     /// can be accepted after the last queue check but before the run ends.
-    private func advanceOrSettle(to continuation: AsyncStream<ThreadEvent>.Continuation) -> Message? {
+    /// Before going idle the host is asked whether the run settles (`SettleGate`), once per run; the queues are looked
+    /// at again after it answers, since input may have arrived while it decided.
+    private func advanceOrSettle(to continuation: AsyncStream<ThreadEvent>.Continuation,
+                                 outcome: SettleGate.Outcome) async -> [Entry]? {
+        var asked = false
+        while true {
+            switch nextStep(asking: !asked, to: continuation) {
+            case .run(let entries):
+                return entries
+            case .settled:
+                return nil
+            case .ask(let gate):
+                asked = true
+                let decision = await gate.decide(stopRequestedNow ? .aborted : outcome)
+                if let entries = carryOn(decision, outcome: outcome) { return entries }
+                // Said, but the run stops: what the model reads waits in the conversation for the next run.
+                for host in decision.messages {
+                    continuation.yield(.hostMessage(host))
+                    if host.context { save(.userMessage(.user(host.content)), to: continuation) }
+                }
+            }
+        }
+    }
+
+    private enum Step { case run([Entry]), ask(SettleGate), settled }
+
+    private func nextStep(asking: Bool, to continuation: AsyncStream<ThreadEvent>.Continuation) -> Step {
         lock.lock()
         activeRun = nil
+        relabel.removeAll()
+        let hosts = hostQueue.map { Entry($0.message) }
         if !stopRequested, !followUpQueue.isEmpty || !steeringQueue.isEmpty {
             // A steer that arrived after the last turn can start a new run.
             let next = Message.user(followUpQueue.isEmpty ? steeringQueue.removeFirst() : followUpQueue.removeFirst())
-            history.append(next)
+            hostQueue.removeAll()
+            let entries = hosts + [Entry(next)]
+            history.append(contentsOf: entries.compactMap(\.message))
             let event = ThreadEvent.queueChanged(steering: steeringQueue, followUp: followUpQueue)
             lock.unlock()
             continuation.yield(event)
-            return next
+            return .run(entries)
         }
+        if !stopRequested, hostQueue.contains(where: \.trigger) {
+            hostQueue.removeAll()
+            history.append(contentsOf: hosts.compactMap(\.message))
+            lock.unlock()
+            return .run(hosts)
+        }
+        if asking, let gate = settleGate {
+            lock.unlock()
+            return .ask(gate)
+        }
+        // Host messages no run took stay in the conversation for the next one.
+        history.append(contentsOf: hosts.compactMap(\.message))
+        hostQueue.removeAll()
         let aborted = stopRequested
         runID = nil
         sink = nil
         lock.unlock()
+        for entry in hosts {
+            if let host = entry.host { continuation.yield(.hostMessage(host)) }
+            if let message = entry.message { save(.userMessage(message), to: continuation) }
+        }
         continuation.yield(.settled(aborted: aborted))
-        return nil
+        return .settled
     }
+
+    /// The host's answer before settling: the entries the run carries on with, or nil when it stops (what the model
+    /// reads of it is added to the conversation either way).
+    private func carryOn(_ decision: SettleGate.Decision, outcome: SettleGate.Outcome) -> [Entry]? {
+        let entries = decision.messages.map(Entry.init)
+        return lock.withLock {
+            history.append(contentsOf: entries.compactMap(\.message))
+            guard decision.continues, outcome == .completed, !stopRequested, entries.contains(where: { $0.message != nil }) else { return nil }
+            return entries
+        }
+    }
+
+    private var stopRequestedNow: Bool { lock.withLock { stopRequested } }
 
     private func save(_ event: AgentEvent, to sink: AsyncStream<ThreadEvent>.Continuation) {
         do { try session?.record(event) }

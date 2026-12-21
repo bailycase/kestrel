@@ -48,6 +48,10 @@ struct Server {
     let out: Output
     let bridge: HostToolBridge
     let gate: HostGate
+    let hooks: HostHooks
+    /// Prompts in the order they came, while the host is asked about each (`set_input_gate`).
+    let inputLane = SerialLane()
+    let hostCommands = HostCommands()
     /// The system prompt without what the host adds (`set_instructions`).
     let basePrompt: String
     let providerID: String
@@ -69,6 +73,7 @@ struct Server {
         defer {
             bridge.failAll("the host disconnected")
             gate.failAll("the host disconnected")
+            hooks.failAll()
             // One-shot clients may close stdin immediately after a catalog query.
             _ = catalogRequests.wait(timeout: .now() + 30)
         }
@@ -170,7 +175,8 @@ struct Server {
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
-                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "toolResultGate": true,
+                "settleGate": true, "inputGate": true, "customMessages": true, "complete": true, "hostCommands": true, "hiddenTools": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -190,9 +196,66 @@ struct Server {
             return
         case "set_tool_gate":
             // On for the named tools, or for every tool when none are named; off asks nothing.
+            // `results`: the host also hears what each of those calls returned, and may change what the model reads.
             let on = (raw["enabled"] as? NSNumber)?.boolValue ?? true
-            thread.setToolGate(on ? gate.gate(tools: raw["tools"] as? [String]) : nil)
+            let names = raw["tools"] as? [String]
+            let review = HostHooks.flag(raw["results"]) == true ? hooks.review(names: names.map(Set.init)) : nil
+            thread.setToolGate(on ? gate.gate(tools: names, review: review) : nil)
             respond(id: id, command: "set_tool_gate")
+            return
+        case "set_settle_gate":
+            // Each run asks the host before it settles, and may carry on with what it says.
+            thread.setSettleGate(HostHooks.flag(raw["enabled"]) == false ? nil : hooks.settleGate())
+            respond(id: id, command: "set_settle_gate")
+            return
+        case "set_input_gate":
+            hooks.asksAboutInput = HostHooks.flag(raw["enabled"]) ?? true
+            respond(id: id, command: "set_input_gate")
+            return
+        case "tool_result_response", "settle_gate_response", "input_gate_response":
+            hooks.respond(id: id ?? "", raw)
+            return
+        case "set_hidden_tools":
+            thread.setHiddenTools(Set(raw["names"] as? [String] ?? []))
+            respond(id: id, command: "set_hidden_tools")
+            return
+        case "register_commands":
+            hostCommands.set(raw["commands"] as? [[String: Any]] ?? [])
+            respond(id: id, command: "register_commands")
+            return
+        case "custom_message":
+            guard let message = HostHooks.message(raw) else {
+                respond(id: id, command: "custom_message", success: false, error: "customType and content are required")
+                return
+            }
+            let disposition = post(message, triggerTurn: HostHooks.flag(raw["triggerTurn"]) ?? false)
+            respond(id: id, command: "custom_message", data: ["disposition": disposition])
+            return
+        case "complete":
+            // One reply from the thread's model, outside the conversation: for a title or a short summary.
+            guard let prompt = raw["prompt"] as? String, !prompt.isEmpty else {
+                respond(id: id, command: "complete", success: false, error: "prompt is required")
+                return
+            }
+            let system = raw["systemPrompt"] as? String ?? ""
+            let model = raw["model"] as? String
+            // `tools` the model may answer through: `{name, description, parameters}`; the calls come back, none run.
+            let tools = (raw["tools"] as? [[String: Any]] ?? []).compactMap { tool -> ToolDefinition? in
+                guard let name = tool["name"] as? String, !name.isEmpty else { return nil }
+                return ToolDefinition(name: name, description: tool["description"] as? String ?? "",
+                                      parameters: tool["parameters"].flatMap(HostHooks.jsonValue) ?? .object(["type": .string("object")]))
+            }
+            Task {
+                do {
+                    let turn = try await thread.complete(prompt: prompt, systemPrompt: system, model: model, tools: tools)
+                    let calls: [[String: Any]] = turn.toolCalls.map { call in
+                        ["name": call.name, "arguments": (try? call.parsedArguments()).map(jsonObject) ?? [String: Any]()]
+                    }
+                    respond(id: id, command: "complete", data: ["text": turn.text.trimmingCharacters(in: .whitespacesAndNewlines), "toolCalls": calls])
+                } catch {
+                    respond(id: id, command: "complete", success: false, error: "\(error)")
+                }
+            }
             return
         case "tool_gate_response":
             let arguments = raw["arguments"].flatMap { value -> JSONValue? in
@@ -225,6 +288,57 @@ struct Server {
             }
         }
 
+        if case .prompt = command, hooks.asksAboutInput {
+            // The host hears each prompt before Kestrel takes it, in the order they came.
+            inputLane.run { await gatedPrompt(command, id: id) }
+            return
+        }
+        execute(command, id: id)
+    }
+
+    /// A prompt once the host has had its say (`input_gate_request`): `{action: "handled"}` takes it no further,
+    /// `{text?}` replaces what it says, and `messages` are shown and, when the model reads them, go before it.
+    private func gatedPrompt(_ command: RPCCommand, id: String?) async {
+        guard case .prompt(let typed, let behavior, let images) = command else { return }
+        let answer = await hooks.ask("input_gate", ["text": typed, "streamingBehavior": behavior?.rawValue ?? NSNull(),
+                                                    "images": images?.count ?? 0, "isStreaming": thread.isRunning])
+        let messages = HostHooks.messages(answer?["messages"])
+        if answer?["action"] as? String == "handled" {
+            for message in messages { show(message) }
+            respond(id: id, command: "prompt", data: ["disposition": "handled"])
+            return
+        }
+        for message in messages { _ = post(message) }
+        execute(.prompt(message: answer?["text"] as? String ?? typed, streamingBehavior: behavior, images: images), id: id)
+    }
+
+    /// A host message: shown, added to the conversation, or the start of a run (`AgentThread.post`). Returns which.
+    @discardableResult
+    private func post(_ message: HostMessage, triggerTurn: Bool = false) -> String {
+        switch thread.post(message, triggerTurn: triggerTurn) {
+        case .shown:
+            show(message)
+            return "shown"
+        case .appended:
+            show(message)
+            return "appended"
+        case .queued:
+            return "queued"
+        case .started(let stream):
+            run(stream)
+            return "started"
+        }
+    }
+
+    /// Writes a host message to the transcript and tells the host, as pi's custom messages are.
+    private func show(_ message: HostMessage) {
+        let record = Transcript.custom(message, at: transcript.stamp())
+        transcript.append(record)
+        out.object(["type": "message_start", "message": record])
+        out.object(["type": "message_end", "message": record])
+    }
+
+    private func execute(_ command: RPCCommand, id: String?) {
         switch command {
         case .prompt(let typed, let behavior, let images):
             let message = commands.expand(typed)
@@ -263,6 +377,7 @@ struct Server {
             // run can settle instead of sitting until the timeout.
             bridge.failAll("the run was aborted", notify: "aborted")
             gate.failAll("the run was aborted")
+            hooks.failAll()
             respond(id: id, command: "abort")
         case .getState:
             respond(id: id, command: "get_state", data: stateData())
@@ -363,7 +478,7 @@ struct Server {
             thread.setAutoCompaction(enabled)
             respond(id: id, command: "set_auto_compaction")
         case .getCommands:
-            respond(id: id, command: "get_commands", data: ["commands": commands.listing])
+            respond(id: id, command: "get_commands", data: ["commands": commands.listing + hostCommands.listing])
         case .registerTools(let tools):
             guard allowHostTools else {
                 respond(id: id, command: "register_tools", success: false, error: "Tools disabled for this launch")
@@ -422,6 +537,11 @@ struct Server {
         // acknowledged, then dropped by the thread's own guard.
         let stream = thread.send(text, images: images)
         transcript.promiseUser()
+        run(stream)
+    }
+
+    /// Writes a run's events as they come.
+    private func run(_ stream: AsyncStream<ThreadEvent>) {
         out.object(["type": "agent_start"])
         out.object(["type": "turn_start"])
 
@@ -507,6 +627,9 @@ struct Server {
                     transcript.append(user)
                     out.object(["type": "message_start", "message": user])
                     out.object(["type": "message_end", "message": user])
+                case .hostMessage(let message):
+                    closeTurn()
+                    show(message)
                 case .textDelta(let delta):
                     openMessage()
                     if open!.textIndex == nil {
@@ -1187,12 +1310,14 @@ public enum KestrelServer {
         let out = Output()
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
+        let hooks = HostHooks(timeout: launch.hostToolTimeout) { record in out.object(record) }
         Server(
             thread: thread,
             transcript: Transcript(session: session, provider: launch.providerLabel ?? launch.providerID ?? "deepseek", model: launch.model),
             out: out,
             bridge: bridge,
             gate: gate,
+            hooks: hooks,
             basePrompt: basePrompt,
             providerID: launch.providerID ?? "deepseek",
             providerLabel: launch.providerLabel ?? launch.providerID ?? "deepseek",

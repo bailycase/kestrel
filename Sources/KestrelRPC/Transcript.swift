@@ -155,6 +155,14 @@ final class Transcript: @unchecked Sendable {
         return message
     }
 
+    /// A host message (`HostMessage`), in the shape of pi's custom message.
+    static func custom(_ message: HostMessage, at time: Double) -> [String: Any] {
+        var record: [String: Any] = ["role": "custom", "customType": message.customType, "content": message.content,
+                                     "display": message.display, "timestamp": time]
+        if let details = message.details { record["details"] = jsonObject(details) }
+        return record
+    }
+
     /// Where a compaction replaced the model's older context with `summary`. The messages before it stay in the transcript.
     static func compactionSummary(_ summary: String, tokensBefore: Int, at time: Double) -> [String: Any] {
         ["role": "compactionSummary", "summary": summary, "tokensBefore": tokensBefore, "timestamp": time]
