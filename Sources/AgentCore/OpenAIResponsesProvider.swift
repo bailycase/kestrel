@@ -217,21 +217,49 @@ package struct OpenAIResponsesProvider: ChatProvider {
 struct ResponsesStream {
     let scriptNames: Set<String>
     private(set) var completed = false
+    private let decoder = JSONDecoder()
+    private static let deltaMarker = Data(".delta".utf8)
+
+    private static func delta(_ type: String, _ value: String?) -> [ProviderEvent] {
+        guard type == "response.output_text.delta" || type == "response.refusal.delta",
+              let value else { return [] }
+        return [.textDelta(value)]
+    }
 
     mutating func consume(_ line: String) throws -> [ProviderEvent] {
         guard !completed, line.hasPrefix("data:") else { return [] }
-        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if payload == "[DONE]" { return [] }
-        guard let event = try? JSONValue.parse(payload), let type = event["type"]?.stringValue else {
+        // JSON accepts surrounding spaces. For token-sized frames, validate the whole
+        // object without trimming or recursively probing every JSONValue case. Skip
+        // this extra pass for large frames (notably the final output replay). The
+        // substring is only a hint; escaped type names still use the full decoder.
+        let data = Data(line.utf8.dropFirst(5))
+        if data.count <= 4_096, data.range(of: Self.deltaMarker) != nil,
+           let fields = try? JSONSerialization.jsonObject(with: data) as? NSDictionary,
+           let type = fields["type"] as? String, type.hasSuffix(".delta") {
+            return Self.delta(type, fields["delta"] as? String)
+        }
+        let event: [String: JSONValue]
+        do {
+            event = try decoder.decode([String: JSONValue].self, from: data)
+        } catch {
+            // Preserve the original sentinel and non-JSON whitespace handling.
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { return [] }
+            guard let fields = try? decoder.decode([String: JSONValue].self, from: Data(payload.utf8)) else {
+                throw ProviderError.stream("invalid Responses event")
+            }
+            event = fields
+        }
+        guard let type = event["type"]?.stringValue else {
             throw ProviderError.stream("invalid Responses event")
         }
         switch type {
-        case "response.output_text.delta", "response.refusal.delta":
-            return event["delta"]?.stringValue.map { [.textDelta($0)] } ?? []
+        case let type where type.hasSuffix(".delta"):
+            return Self.delta(type, event["delta"]?.stringValue)
         case "response.failed":
             throw OpenAIResponsesProvider.responseError(event["response"]?["error"])
         case "error":
-            throw OpenAIResponsesProvider.responseError(event["error"] ?? event)
+            throw OpenAIResponsesProvider.responseError(event["error"] ?? .object(event))
         case "response.incomplete":
             throw ProviderError.stream("OpenAI returned an incomplete response; no tool calls were executed")
         case "response.completed":
