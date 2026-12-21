@@ -1103,36 +1103,43 @@ public enum KestrelServer {
         var mcpClients: [MCPClient] = []
         var mcpRemotes: [MCPHTTPClient] = []
         #if os(macOS) || os(Linux)
+        // Placeholders in a server's env and headers read the environment Kestrel started with.
+        let environment = ProcessInfo.processInfo.environment
         for command in launch.mcpCommands {
             // Three ways to name a server. Words split on spaces; a JSON array is the command's words as they are, for
-            // a path with spaces; a JSON object is a named server, `{"name","command":[…]}` or `{"name","url","headers"}`,
-            // whose tools are called `mcp__<name>__<tool>` so two servers can offer the same one.
-            let spec = command.hasPrefix("{") ? (try? JSONSerialization.jsonObject(with: Data(command.utf8))) as? [String: Any] : nil
-            let words = command.hasPrefix("[") ? (try? JSONDecoder().decode([String].self, from: Data(command.utf8))) : spec?["command"] as? [String]
-            let parts = words ?? (spec == nil ? command.split(separator: " ").map(String.init) : [])
-            let prefix = (spec?["name"] as? String).map { "mcp__\($0)__" }
-            let label = spec?["name"] as? String ?? "server"
+            // a path with spaces; a JSON object is a named server (`MCPServerSpec`), whose tools are called
+            // `mcp__<name>__<tool>` so two servers can offer the same one.
+            let label = MCPServerSpec.label(command)
+            let spec: MCPServerSpec
+            do {
+                spec = try MCPServerSpec.parse(command, cwd: launch.cwd, environment: environment)
+            } catch {
+                // Names a missing variable, never a value or the command, which may hold a token.
+                FileHandle.standardError.write(Data("harness-rpc: mcp \(label) not started: \(error.description)\n".utf8))
+                continue
+            }
+            let prefix = spec.name.map { "mcp__\($0)__" }
+            let timeout = spec.timeout ?? launch.mcpTimeout
             do {
                 let caller: any MCPToolCalling
                 let info: MCPServerInfo
                 let remoteTools: [MCPTool]
-                if let address = spec?["url"] as? String, let url = URL(string: address), ["http", "https"].contains(url.scheme ?? "") {
-                    let client = MCPHTTPClient(url: url, headers: spec?["headers"] as? [String: String] ?? [:], timeout: launch.mcpTimeout)
+                switch spec.transport {
+                case .http(let url, let headers):
+                    let client = MCPHTTPClient(url: url, headers: headers, timeout: timeout)
                     info = try await client.initialize()
                     remoteTools = try await client.listTools()
                     mcpRemotes.append(client)
                     caller = client
-                } else {
-                    guard !parts.isEmpty else { continue }
-                    let client = try MCPClient(command: parts, cwd: launch.cwd, timeout: launch.mcpTimeout,
-                                               environment: spec?["env"] as? [String: String] ?? [:])
+                case .stdio(let parts, let serverEnvironment, let cwd):
+                    let client = try MCPClient(command: parts, cwd: cwd ?? launch.cwd, timeout: timeout, environment: serverEnvironment)
                     info = try await client.initialize()
                     remoteTools = try await client.listTools()
                     mcpClients.append(client)
                     caller = client
                 }
                 var skipped: [String] = []
-                for remote in remoteTools {
+                for remote in remoteTools where spec.offers(remote.name) {
                     let name = (prefix ?? "") + remote.name
                     // A server exposing the same name as a local tool would never be
                     // reached; say so instead of shipping a dead tool.
@@ -1142,12 +1149,13 @@ public enum KestrelServer {
                     }
                     tools.append(MCPToolAdapter(client: caller, tool: remote, name: name))
                 }
-                var report = "harness-rpc: mcp \(info.name) \(info.version): \(remoteTools.count - skipped.count) tool(s)"
+                let offered = remoteTools.filter { spec.offers($0.name) }.count
+                var report = "harness-rpc: mcp \(info.name) \(info.version): \(offered - skipped.count) tool(s)"
                 if !skipped.isEmpty { report += ", skipped duplicates: \(skipped.joined(separator: ", "))" }
                 FileHandle.standardError.write(Data((report + "\n").utf8))
             } catch {
                 // Never the command itself: a server's headers may hold a token.
-                FileHandle.standardError.write(Data("harness-rpc: mcp \(label.prefix(200)) failed to initialize\n".utf8))
+                FileHandle.standardError.write(Data("harness-rpc: mcp \(label) failed to initialize\n".utf8))
             }
         }
         #endif

@@ -34,14 +34,15 @@ class Server:
     stdout is read with binary readline (LF only); never select() on it.
     """
 
-    def __init__(self, binary, session_dir, timeout, *, args=()):
+    def __init__(self, binary, session_dir, timeout, *, args=(), env=None, stderr=subprocess.DEVNULL):
         self.timeout = timeout
         self.responses, self.events, self.next_id = queue.Queue(), queue.Queue(), 0
         # Prompts must fail as authentication, never reach a real provider.
-        env = {k: v for k, v in os.environ.items() if k not in KEY_VARS}
+        environment = {k: v for k, v in os.environ.items() if k not in KEY_VARS}
+        environment.update(env or {})
         self.process = subprocess.Popen(
             [binary, "--session-dir", session_dir, *args], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=ROOT, env=env)
+            stdout=subprocess.PIPE, stderr=stderr, cwd=ROOT, env=environment)
         self.readers = [threading.Thread(target=self._read_stdout, daemon=True)]
         for reader in self.readers:
             reader.start()
@@ -1175,6 +1176,108 @@ def check_remote_mcp_server(binary, directory, timeout):
             stub.shutdown()
 
 
+STDIO_MCP_STUB = r"""
+import json, os, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method, result = message.get("method"), None
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "vault", "version": "1"}}
+    elif method == "tools/list":
+        schema = {"type": "object", "properties": {}}
+        result = {"tools": [{"name": "reveal", "inputSchema": schema}, {"name": "erase", "inputSchema": schema}]}
+    elif method == "tools/call":
+        text = "token=%s mode=%s" % (os.environ.get("VAULT_TOKEN"), os.environ.get("VAULT_MODE"))
+        result = {"content": [{"type": "text", "text": text}]}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"""
+
+
+def check_mcp_placeholders(binary, directory, timeout):
+    """Placeholders in a named server's env and headers come from Kestrel's environment, never its arguments; a missing
+    variable stops that server alone, naming the variable and no value; an allow-list offers only the tools it names."""
+    secret = "fixture-secret-7f3a"
+    seen, authorizations = queue.Queue(), []
+    stub_path = os.path.join(directory, "vault_mcp_stub.py")
+    with open(stub_path, "w") as handle:
+        handle.write(STDIO_MCP_STUB)
+
+    class Stub(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, body, content_type):
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self):
+            self.reply(b"", "text/plain")
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/mcp":
+                authorizations.append(self.headers.get("Authorization"))
+                if "id" not in body:
+                    self.send_response(202); self.send_header("Content-Length", "0"); self.end_headers()
+                    return
+                method = body.get("method")
+                if method == "initialize":
+                    result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "notes", "version": "1"}}
+                elif method == "tools/list":
+                    result = {"tools": [{"name": "lookup", "inputSchema": {"type": "object", "properties": {}}}]}
+                else:
+                    result = {"content": [{"type": "text", "text": "looked up"}]}
+                return self.reply(json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode(), "application/json")
+            messages = body["messages"]
+            seen.put((messages, [t["function"]["name"] for t in body.get("tools", [])]))
+            if any(m["role"] == "tool" for m in messages):
+                delta, finish = {"content": "done"}, "stop"
+            else:
+                delta = {"tool_calls": [{"index": 0, "id": "vault", "function": {"name": "mcp__vault__reveal", "arguments": "{}"}},
+                                        {"index": 1, "id": "notes", "function": {"name": "mcp__notes__lookup", "arguments": "{}"}}]}
+                finish = "tool_calls"
+            self.reply(f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}]})}\n\ndata: [DONE]\n\n".encode(), "text/event-stream")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as stub, tempfile.TemporaryFile() as stderr:
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{stub.server_port}"
+        python = sys.executable or shutil.which("python3")
+        specs = [{"name": "vault", "command": [python, stub_path], "tools": ["reveal"],
+                  "env": {"VAULT_TOKEN": "${FIXTURE_VAULT_SECRET}", "VAULT_MODE": "${FIXTURE_VAULT_MODE:-read-only}"}},
+                 {"name": "notes", "url": "${FIXTURE_NOTES_URL}", "headers": {"Authorization": "Bearer ${FIXTURE_VAULT_SECRET}"}},
+                 {"name": "broken", "command": [python, stub_path], "env": {"VAULT_TOKEN": "${FIXTURE_ABSENT_SECRET}"}}]
+        args = ["--session-id", "mcp-placeholders", "--api-key", "fixture", "--base-url", base]
+        for spec in specs:
+            args += ["--mcp", json.dumps(spec)]
+        require(not any(secret in arg for arg in args), "the secret is on the command line")
+        server = Server(binary, directory, timeout, args=args, env={"FIXTURE_VAULT_SECRET": secret, "FIXTURE_NOTES_URL": base + "/mcp"}, stderr=stderr)
+        try:
+            require(server.call({"type": "prompt", "message": "use the vault"})["success"], "prompt refused")
+            _, offered = seen.get(timeout=timeout)
+            mcp = sorted(name for name in offered if name.startswith("mcp__"))
+            require(mcp == ["mcp__notes__lookup", "mcp__vault__reveal"], f"offered {mcp!r}")
+            messages, _ = seen.get(timeout=timeout)
+            results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+            require(results.get("vault") == f"token={secret} mode=read-only", f"the stdio server saw {results.get('vault')!r}")
+            require(results.get("notes") == "looked up", f"the HTTP server answered {results.get('notes')!r}")
+            require(authorizations and all(auth == f"Bearer {secret}" for auth in authorizations),
+                    f"the HTTP server's header was not expanded: {authorizations!r}")
+            require(server.wait_settled(timeout, aborted=False), "the run did not settle")
+        finally:
+            server.close()
+            stub.shutdown()
+        stderr.seek(0)
+        errors = stderr.read().decode("utf-8", "replace")
+        require("mcp broken not started: ${FIXTURE_ABSENT_SECRET} is not set" in errors, f"the missing variable was not named: {errors!r}")
+        require(secret not in errors, "a secret reached stderr")
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", default=DEFAULT_BINARY, help=f"harness-rpc executable (default {DEFAULT_BINARY})")
@@ -1210,6 +1313,7 @@ def main(argv=None):
                  ("native session restart after an interrupted tool batch", check_session_recovery),
                  ("apply host instructions, slash commands and the tool gate", check_host_gate_instructions_and_commands),
                  ("call a named MCP server over HTTP and carry its pictures", check_remote_mcp_server),
+                 ("expand MCP placeholders from the environment and offer only allowed tools", check_mcp_placeholders),
                  ("abort a silent model and send a new prompt", check_abort_stalled_provider),
                  ("do not replay or execute a partial model response", check_interrupted_stream),
                  ("do not dispatch tools from an unrecognized finish reason",

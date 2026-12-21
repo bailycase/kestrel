@@ -1,0 +1,66 @@
+import Foundation
+import Testing
+@testable import KestrelRPC
+
+@Suite("MCP server specs")
+struct MCPServerSpecTests {
+    private let cwd = URL(fileURLWithPath: "/work/project")
+
+    @Test func placeholdersInEnvAndHeadersReadTheEnvironment() throws {
+        let environment = ["VAULT_TOKEN": "s3cret", "REGION": "eu", "EMPTY": ""]
+        let stdio = try MCPServerSpec.parse(#"{"name":"vault","command":["vault-mcp","--region","${REGION}"],"env":{"TOKEN":"${VAULT_TOKEN}","MODE":"${MODE:-read}","BLANK":"${EMPTY:-none}","LITERAL":"$HOME ${} ${1X} ${UNCLOSED"}}"#,
+                                            cwd: cwd, environment: environment)
+        // The command's words are used as given: only env and headers are expanded.
+        #expect(stdio.transport == .stdio(command: ["vault-mcp", "--region", "${REGION}"],
+                                          environment: ["TOKEN": "s3cret", "MODE": "read", "BLANK": "none", "LITERAL": "$HOME ${} ${1X} ${UNCLOSED"],
+                                          cwd: nil))
+        #expect(stdio.name == "vault")
+
+        let http = try MCPServerSpec.parse(#"{"name":"notes","url":"https://example.org/mcp","headers":{"Authorization":"Bearer ${VAULT_TOKEN}"}}"#,
+                                           cwd: cwd, environment: environment)
+        #expect(http.transport == .http(url: URL(string: "https://example.org/mcp")!, headers: ["Authorization": "Bearer s3cret"]))
+        let address = try MCPServerSpec.parse(#"{"name":"notes","url":"https://${REGION}.example.org/mcp?key=${VAULT_TOKEN}"}"#, cwd: cwd, environment: environment)
+        #expect(address.transport == .http(url: URL(string: "https://eu.example.org/mcp?key=s3cret")!, headers: [:]))
+    }
+
+    @Test func aMissingVariableFailsTheServerNamingTheVariableAndNoValue() {
+        let raw = #"{"name":"vault","url":"https://example.org/mcp","headers":{"Authorization":"Bearer ${VAULT_TOKEN}","X-Other":"${OTHER}"}}"#
+        do {
+            _ = try MCPServerSpec.parse(raw, cwd: cwd, environment: ["OTHER": "s3cret"])
+            Issue.record("a missing variable should fail the server")
+        } catch {
+            #expect(error.description == "${VAULT_TOKEN} is not set")
+            #expect(!error.description.contains("s3cret"))
+        }
+        #expect(MCPServerSpec.label(raw) == "vault", "the server is named by its name, never its address")
+    }
+
+    @Test func anAllowListOffersOnlyTheNamedToolsAndATimeoutAndFolderAreTheServersOwn() throws {
+        let spec = try MCPServerSpec.parse(#"{"name":"vault","command":["vault-mcp"],"cwd":"tools","tools":["read","list"],"timeout":12}"#,
+                                           cwd: cwd, environment: [:])
+        #expect(spec.offers("read") && spec.offers("list") && !spec.offers("delete"))
+        #expect(spec.timeout == 12)
+        #expect(spec.transport == .stdio(command: ["vault-mcp"], environment: [:], cwd: URL(fileURLWithPath: "/work/project/tools")))
+        let open = try MCPServerSpec.parse(#"{"name":"vault","command":["vault-mcp"]}"#, cwd: cwd, environment: [:])
+        #expect(open.offers("delete"), "without a list, every tool is offered")
+        let none = try MCPServerSpec.parse(#"{"name":"vault","command":["vault-mcp"],"tools":[]}"#, cwd: cwd, environment: [:])
+        #expect(!none.offers("read"))
+    }
+
+    @Test func plainCommandLinesAndArraysStayAsTheyWere() throws {
+        #expect(try MCPServerSpec.parse("server --flag ${X}", cwd: cwd, environment: [:]).transport
+                == .stdio(command: ["server", "--flag", "${X}"], environment: [:], cwd: nil))
+        #expect(try MCPServerSpec.parse(#"["/a path/server","--flag"]"#, cwd: cwd, environment: [:]).transport
+                == .stdio(command: ["/a path/server", "--flag"], environment: [:], cwd: nil))
+    }
+
+    @Test func aMalformedServerIsRefusedWithWhatIsWrong() {
+        for (raw, problem) in [(#"{"name":"a b","command":["x"]}"#, "a name is letters, digits, - and _"),
+                               (#"{"name":"a","url":"ftp://example.org"}"#, "the url is not an http or https address"),
+                               (#"{"name":"a"}"#, "it needs a \"command\" (a list of words) or a \"url\""),
+                               (#"{"name":"a","command":["x"],"tools":"read"}"#, "\"tools\" is a list of tool names"),
+                               (#"{"name":"a","command":["x"],"env":{"N":1}}"#, "\"env\" maps names to strings")] {
+            #expect(throws: MCPServerSpec.Problem(description: problem)) { try MCPServerSpec.parse(raw, cwd: cwd, environment: [:]) }
+        }
+    }
+}
