@@ -247,6 +247,10 @@ public struct OpenAIProvider: ChatProvider {
     var googleToken: (@Sendable (String?) async throws -> String)?
     /// Set only for OpenAI's own API, which takes `service_tier`.
     package var speed: ServiceTierSetting?
+    /// One conversation's `prompt_cache_key`. Sent only to OpenAI's own API, as pi does: other
+    /// compatible services may reject an unknown field, and cache by prefix on their own.
+    package var promptCacheKey: String?
+    package var promptCacheRetention = PromptCacheRetention.configured
 
     package init(baseURL: URL, apiKey: String, providerID: String?) {
         #if os(macOS)
@@ -254,6 +258,7 @@ public struct OpenAIProvider: ChatProvider {
         #else
         self.init(baseURL: baseURL, apiKey: apiKey)
         #endif
+        promptCacheKey = UUID().uuidString.lowercased()
         #if os(macOS)
         if providerID == "gemini" {
             googleToken = { try await GoogleAccount.shared.accessToken(rejecting: $0) }
@@ -443,6 +448,10 @@ public struct OpenAIProvider: ChatProvider {
     private func makeURLRequest(_ request: ChatRequest, history: EncodedHistory?, scope: UUID?) throws -> URLRequest {
         var request = request
         request.serviceTier = speed?.wireValue
+        if baseURL.scheme == "https", baseURL.host?.lowercased() == "api.openai.com", promptCacheRetention != .none {
+            request.promptCacheKey = PromptCacheRetention.key(promptCacheKey)
+            request.promptCacheRetention = promptCacheRetention == .long ? "24h" : nil
+        }
         var urlRequest = URLRequest(url: chatCompletionsURL)
         urlRequest.httpMethod = "POST"
         urlRequest.timeoutInterval = 180
@@ -475,6 +484,7 @@ public struct OpenAIProvider: ChatProvider {
             let systemPrompt: String?
             /// The speed is in the envelope, so a change mid-run must not reuse the old one.
             let serviceTier: String?
+            let promptCacheKey: String?
         }
         private let lock = NSLock()
         private var entry: Entry?
@@ -483,6 +493,7 @@ public struct OpenAIProvider: ChatProvider {
         func encode(_ request: ChatRequest, scope: UUID?, with encoder: JSONEncoder) throws -> Data {
             try lock.withLock {
                 if let old = entry, request.messages.count >= old.messageCount, old.serviceTier == request.serviceTier,
+                   old.promptCacheKey == request.promptCacheKey,
                    old.scope == scope || matchesEnvelope(request, entry: old, with: encoder) {
                     if request.messages.count == old.messageCount { return old.body }
                     let extra = try encoder.encode(WireMessages(messages: request.messages.dropFirst(old.messageCount)))
@@ -495,7 +506,8 @@ public struct OpenAIProvider: ChatProvider {
                         let insertion = body.count
                         body.append(old.body[old.insertion...])
                         entry = Entry(body: body, messageCount: request.messages.count, insertion: insertion,
-                                      scope: scope, systemPrompt: request.systemPrompt, serviceTier: request.serviceTier)
+                                      scope: scope, systemPrompt: request.systemPrompt, serviceTier: request.serviceTier,
+                                      promptCacheKey: request.promptCacheKey)
                         return body
                     }
                 }
@@ -512,7 +524,8 @@ public struct OpenAIProvider: ChatProvider {
                 guard let tail = encodeEnvelope(request, with: encoder) else { return body }
                 if tail.first == 93, body.suffix(tail.count) == tail {
                     entry = Entry(body: body, messageCount: request.messages.count, insertion: body.count - tail.count,
-                                  scope: scope, systemPrompt: request.systemPrompt, serviceTier: request.serviceTier)
+                                  scope: scope, systemPrompt: request.systemPrompt, serviceTier: request.serviceTier,
+                                  promptCacheKey: request.promptCacheKey)
                 }
                 return body
             }
@@ -544,7 +557,10 @@ public struct OpenAIProvider: ChatProvider {
 
     private struct RequestBody: Encodable {
         let request: ChatRequest
-        enum Key: String, CodingKey { case model, messages, stream, stream_options, tools, thinking, reasoning_effort, service_tier }
+        enum Key: String, CodingKey {
+            case model, messages, stream, stream_options, tools, thinking, reasoning_effort, service_tier
+            case prompt_cache_key, prompt_cache_retention
+        }
         struct Tool: Encodable {
             let type = "function"
             let function: Definition
@@ -560,6 +576,8 @@ public struct OpenAIProvider: ChatProvider {
             try wire.encode(true, forKey: .stream)
             try wire.encode(["include_usage": true], forKey: .stream_options)
             try wire.encodeIfPresent(request.serviceTier, forKey: .service_tier)
+            try wire.encodeIfPresent(request.promptCacheKey, forKey: .prompt_cache_key)
+            try wire.encodeIfPresent(request.promptCacheRetention, forKey: .prompt_cache_retention)
             var messages = wire.nestedUnkeyedContainer(forKey: .messages)
             if let system = request.systemPrompt, !system.isEmpty {
                 try messages.encode(["role": "system", "content": system])

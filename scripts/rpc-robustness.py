@@ -351,13 +351,18 @@ def check_live_tool_arguments(binary, directory, timeout):
     is_mac = sys.platform == "darwin"
     values = ([{"script": "return await tools.write(" + json.dumps(args, ensure_ascii=False) + ");"}
                for args in direct] if is_mac else direct)
+    # OpenAI's prompt cache fields go to OpenAI only; a compatible service may reject them.
+    cache_hints = []
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_POST(self):
-            messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            cache_hints.extend(sorted({"prompt_cache_key", "prompt_cache_retention"} & request.keys()))
+            cache_hints.extend(h for h in ("session-id", "x-client-request-id") if self.headers.get(h))
+            messages = request["messages"]
             writes = sum(m["role"] == "tool" for m in messages)
             if writes < len(values):
                 args = json.dumps(values[writes], ensure_ascii=False)
@@ -401,6 +406,7 @@ def check_live_tool_arguments(binary, directory, timeout):
                 require(observed == values, f"{kind} sent incorrect tool arguments: {observed!r}")
             with open(os.path.join(workspace, "write.txt"), "rb") as written:
                 require(written.read() == contents[-1].encode(), "tool did not write the second value")
+            require(not cache_hints, f"a compatible endpoint received OpenAI cache hints: {cache_hints}")
         finally:
             server.close()
             stub.shutdown()
