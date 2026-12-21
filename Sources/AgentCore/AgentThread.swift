@@ -335,6 +335,11 @@ public final class AgentThread: @unchecked Sendable {
         lock.withLock { beforeRequest = hook }
     }
 
+    /// Whether input waits for the run in flight: steering, a follow-up, or a host message that will get a reply.
+    public var hasPendingInput: Bool {
+        lock.withLock { !steeringQueue.isEmpty || !followUpQueue.isEmpty || hostQueue.contains { $0.delivery == .steer || $0.trigger } }
+    }
+
     public func currentTools() -> [any Tool] {
         lock.lock()
         defer { lock.unlock() }

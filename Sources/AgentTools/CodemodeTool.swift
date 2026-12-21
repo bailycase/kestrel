@@ -60,7 +60,7 @@ public struct CodemodeTool: Tool, ScriptInputTool {
         guard timeout.isFinite, timeout >= 100, timeout <= 300_000 else {
             throw ToolError.invalidArguments("timeout_ms must be between 100 and 300000")
         }
-        return try await run(script, timeout: Int64(timeout), gate: context.gate, parent: context.parentCallID)
+        return try await run(script, timeout: Int64(timeout), gate: context.gate, parent: context.callID)
     }
 
     private struct Start: Encodable { let script: String; let names: [String] }

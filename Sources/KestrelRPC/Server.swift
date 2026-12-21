@@ -72,6 +72,12 @@ struct Server {
     let speed: ServiceTierSetting?
     /// A host's hold at the run's next boundary (`hold_at_boundary`).
     let hold: BoundaryHold
+    /// A helper's pause (`--child`); nil for any other launch.
+    var pause: ChildMode.Pause? = nil
+    /// The tools a helper was asked for and has, as it was asked for them; reported once at start.
+    var childTools: [String]? = nil
+    /// What the launch itself asks before a tool call (a helper's refusal of long sleeps), ahead of the host's gate.
+    var launchGate: ToolGate? = nil
 
     private let catalogRequests = DispatchGroup()
 
@@ -82,6 +88,13 @@ struct Server {
             hooks.failAll()
             // One-shot clients may close stdin immediately after a catalog query.
             _ = catalogRequests.wait(timeout: .now() + 30)
+        }
+        if let childTools {
+            // What a helper's parent checks it has, as a pi helper reports it.
+            let report = (try? JSONSerialization.data(withJSONObject: ["shepherdChildTools": childTools]))
+                .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+            out.object(["type": "extension_ui_request", "id": UUID().uuidString.lowercased(), "method": "notify",
+                        "message": report, "notifyType": "info"])
         }
         #if compiler(>=6.2) && os(macOS)
         if #available(macOS 26.0, *), let input = fdopen(STDIN_FILENO, "r") {
@@ -200,7 +213,7 @@ struct Server {
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
                 "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "toolResultGate": true,
                 "settleGate": true, "inputGate": true, "customMessages": true, "contextMessages": true, "complete": true, "hostCommands": true, "hiddenTools": true, "contextTrim": true, "compaction": true, "imageDescriber": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
-                "checkpointRecovery": true, "restartRecovery": true, "holdAtBoundary": true, "seedHistory": true, "readOnly": true,
+                "checkpointRecovery": true, "restartRecovery": true, "holdAtBoundary": true, "seedHistory": true, "readOnly": true, "child": pause != nil,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -224,7 +237,7 @@ struct Server {
             let on = (raw["enabled"] as? NSNumber)?.boolValue ?? true
             let names = raw["tools"] as? [String]
             let review = HostHooks.flag(raw["results"]) == true ? hooks.review(names: names.map(Set.init)) : nil
-            thread.setToolGate(on ? gate.gate(tools: names, review: review) : nil)
+            thread.setToolGate(ToolGate.chain(launchGate, on ? gate.gate(tools: names, review: review) : nil))
             respond(id: id, command: "set_tool_gate")
             return
         case "set_settle_gate":
@@ -407,6 +420,12 @@ struct Server {
     private func execute(_ command: RPCCommand, id: String?) {
         switch command {
         case .prompt(let typed, let behavior, let images):
+            // A helper's parent pauses it before its next model request, or lets it go on, whatever it is doing.
+            if let pause, typed == ChildMode.pauseCommand || typed == ChildMode.continueCommand {
+                if typed == ChildMode.pauseCommand { pause.pause() } else { pause.resume() }
+                respond(id: id, command: "prompt", data: ["disposition": "command"])
+                return
+            }
             let message = commands.expand(typed)
             let attachments = (images ?? []).map {
                 ImageAttachment(data: $0.data, mimeType: $0.mimeType)
@@ -440,6 +459,8 @@ struct Server {
         case .abort:
             thread.abort()
             hold.releaseAll()
+            // A paused run is held before its next request; it ends instead.
+            pause?.resume()
             // A host tool may still be waiting for its answer; release it so the
             // run can settle instead of sitting until the timeout.
             bridge.failAll("the run was aborted", notify: "aborted")
@@ -1024,6 +1045,12 @@ struct Launch {
     /// A host's own instructions, after the built-in or replaced prompt.
     var appendedPrompt: String?
     var subagents = false
+    /// A helper another agent runs (`ChildMode`).
+    var child = false
+    /// The built-in tools to offer, by name (`ChildMode.tools`); nil offers the usual set.
+    var toolNames: [String]?
+    /// Messages a new session starts with (`WireMessages`), one JSON message per line.
+    var seedMessages: URL?
     var noBuiltins = false
     var noTools = false
     /// `--read-only`: reading and searching files only. No shell, edits, subagents, MCP servers or host tools.
@@ -1121,6 +1148,13 @@ struct Launch {
                 guard let file = next("--append-system-prompt-file"), let text = try? String(contentsOfFile: file, encoding: .utf8) else { optionError("cannot read appended system prompt file") }
                 launch.appendedPrompt = text
             case "--subagents": launch.subagents = true
+            case "--child": launch.child = true
+            case "--tools":
+                if let raw = next("--tools") {
+                    launch.toolNames = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                }
+            case "--seed-messages":
+                if let raw = next("--seed-messages") { launch.seedMessages = URL(fileURLWithPath: raw) }
             case "--no-codemode":
                 FileHandle.standardError.write(Data("harness-rpc: --no-codemode has been removed; Codemode is always available on macOS\n".utf8))
                 exit(2)
@@ -1358,6 +1392,11 @@ public enum KestrelServer {
             }
             session = try launch.sessionDirectory.map { directory in
                 let url = try SessionStore.path(in: directory, id: launch.sessionID)
+                // A new session that starts from a copy of another conversation: write it, then open the session as saved.
+                if let seed = launch.seedMessages, (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0 == 0 {
+                    let messages = WireMessages.read((try? Data(contentsOf: seed)) ?? Data())
+                    try SessionStore(url: url, id: launch.sessionID, workingDirectory: launch.cwd).append(messages)
+                }
                 return try SessionStore(url: url, id: launch.sessionID, workingDirectory: launch.cwd)
             }
         } catch {
@@ -1390,7 +1429,16 @@ public enum KestrelServer {
         let toolOutputs = ToolOutputStore.standard
         var tools: [any Tool] = launch.noBuiltins ? []
             : launch.readOnly ? DefaultTools.readOnly(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
-            : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+            : launch.toolNames.map { ChildMode.tools(named: $0, workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped }) }
+            ?? DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+        // A helper's own tools: its parent's channel, and a wait that hears the parent while it waits on a job.
+        let pendingInput = PendingInput()
+        if launch.child {
+            if launch.toolNames?.contains(ChildMode.parentMessage) ?? true { tools.append(ParentMessageTool()) }
+            if tools.contains(where: { $0.name == "shell" }), launch.toolNames?.contains(ChildMode.waitTool) ?? true {
+                tools.append(WaitTool(cwd: launch.cwd, pending: { pendingInput.value }))
+            }
+        }
         if !skills.isEmpty {
             tools.append(SkillTool(skills: skills))
         }
@@ -1495,10 +1543,19 @@ public enum KestrelServer {
         if let limits = launch.trimContext {
             thread.setContextTrim(ContextTrim(limits: limits, file: ContextTrim.file(beside: session?.url)))
         }
+        pendingInput.thread = thread
+        let pause = launch.child ? ChildMode.Pause() : nil
+        let launchGate = tools.contains(where: { $0.name == ChildMode.waitTool }) ? ChildMode.sleepGate : nil
+        thread.setToolGate(launchGate)
         let out = Output()
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let hold = BoundaryHold { out.object(["type": "boundary_held", "sessionId": launch.sessionID]) }
-        thread.setBeforeRequest { conversation in await hold.wait(conversation) }
+        // Before each model request a paused helper waits for its parent, then a host's hold may keep the run at that boundary.
+        thread.setBeforeRequest { [pause] conversation in
+            await pause?.wait()
+            guard !stop.isStopped else { return }
+            await hold.wait(conversation)
+        }
         let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let hooks = HostHooks(timeout: launch.hostToolTimeout) { record in out.object(record) }
         Server(
@@ -1521,8 +1578,22 @@ public enum KestrelServer {
             contextWindow: contextWindow,
             maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000,
             speed: speed,
-            hold: hold
+            hold: hold,
+            pause: pause,
+            childTools: launch.child ? ChildMode.available(launch.toolNames ?? tools.map(\.name), tools: tools) : nil,
+            launchGate: launchGate
         ).run()
         exit(0)
     }
+}
+
+/// Whether a message from the host waits for the thread: what a helper's `wait` listens for.
+final class PendingInput: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var owner: AgentThread?
+    var thread: AgentThread? {
+        get { lock.withLock { owner } }
+        set { lock.withLock { owner = newValue } }
+    }
+    var value: Bool { thread?.hasPendingInput ?? false }
 }

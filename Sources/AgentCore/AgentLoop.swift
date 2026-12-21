@@ -28,8 +28,8 @@ public struct AgentConfig: Sendable {
     /// Turns pictures into words for a model that can't view them (`ImageDescriber`); nil sends them as they are.
     public var imageDescriber: ImageDescriber?
     /// Awaited before each model request with the conversation as it stands, which then ends with the user's message or
-    /// the latest tool results: a host may hold the run at that boundary (to hand it to another process) until it
-    /// returns. A stop while it waits ends the run there. Nil never holds.
+    /// the latest tool results: a host may hold the run at that boundary (to hand it to another process, or while a
+    /// helper is paused) until it returns. A stop while it waits ends the run there. Nil never holds.
     public var beforeRequest: (@Sendable ([Message]) async -> Void)?
     package var streamsToolOutput = true
     package var recordTurnTimings = false
@@ -857,7 +857,7 @@ public enum AgentLoop {
         } : .silent
         context.parallelLanes = parallelLanes
         context.gate = gate
-        context.parentCallID = call.id
+        context.callID = call.id
         do {
             var arguments = try arguments ?? call.parsedArguments()
             if trimsContext, let path = ContextTrim.placeholder(in: arguments) {

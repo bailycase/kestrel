@@ -52,10 +52,11 @@ public struct ToolContext: Sendable {
     package private(set) var outputSink: (@Sendable (String) -> Void)?
     // Number of independent lanes that may be running alongside this call, including its own.
     package var parallelLanes = 1
-    /// The host's say over calls this one makes on the model's behalf (a Codemode script's own tool calls), and the
-    /// id of the call they run inside: a nested call is asked about as `<parent>.<n>`, like any other.
+    /// The host's say over calls this one makes on the model's behalf (a Codemode script's own tool calls).
     public var gate: ToolGate?
-    public var parentCallID: String?
+    /// The id of the model's tool call this is, when the loop runs it: a host ties what the call does to its row, and a
+    /// Codemode script's nested calls are asked about as `<callID>.<n>`.
+    public var callID: String?
 
     public init(emitOutput: @escaping @Sendable (String) -> Void) {
         self.outputSink = emitOutput
@@ -86,6 +87,24 @@ public struct ToolGate: Sendable {
                 review: (@Sendable (ToolCall, JSONValue, ToolOutput) async -> ToolOutput?)? = nil) {
         self.decide = decide
         self.review = review
+    }
+
+    /// `first` is asked before `second`, with the arguments it allowed; a call either denies never runs. What a call
+    /// returned is reviewed by `second`, else by `first`. Nil when both are.
+    public static func chain(_ first: ToolGate?, _ second: ToolGate?) -> ToolGate? {
+        guard let first else { return second }
+        guard let second else { return first }
+        return ToolGate(decide: { call, arguments in
+            var current = arguments
+            var replaced = false
+            for gate in [first, second] {
+                switch await gate.decide(call, current) {
+                case .deny(let reason): return .deny(reason)
+                case .allow(let replacement): if let replacement { current = replacement; replaced = true }
+                }
+            }
+            return .allow(replacing: replaced ? current : nil)
+        }, review: second.review ?? first.review)
     }
 
     /// Runs `body` as the gate says: asked first, then reviewed. A denied call never runs.

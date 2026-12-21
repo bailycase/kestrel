@@ -20,6 +20,6 @@ let package = Package(
         .target(name: "KestrelRPC", dependencies: ["AgentCore", "AgentTools"]),
         .executableTarget(name: "harness-rpc", dependencies: ["KestrelRPC"]),
         .testTarget(name: "AgentCoreTests", dependencies: ["AgentCore", "AgentTools"], exclude: ["Fixtures"]),
-        .testTarget(name: "KestrelRPCTests", dependencies: ["KestrelRPC"]),
+        .testTarget(name: "KestrelRPCTests", dependencies: ["KestrelRPC", "AgentTools"]),
     ]
 )

@@ -258,7 +258,7 @@ enum SeedHistory {
             return [.assistant(AssistantTurn(text: text, reasoning: reasoning.isEmpty ? nil : reasoning, toolCalls: calls, finishReason: finish))]
         case "toolResult":
             return [.tool(ToolMessage(callID: safeID(message["toolCallId"] as? String ?? ""), name: message["toolName"] as? String ?? "",
-                                      content: text, isError: message["isError"] as? Bool ?? false, images: images))]
+                                      content: text, isError: message["isError"] as? Bool ?? false, images: images.isEmpty ? nil : images))]
         case "compactionSummary":
             return [.user(Compactor.summaryPrefix + (message["summary"] as? String ?? ""))]
         case "branchSummary":
