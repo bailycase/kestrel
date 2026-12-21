@@ -383,6 +383,20 @@ public enum DefaultTools {
         #endif
     }
 
+    /// What a read-only session (`--read-only`, a host's side question) is told about its tools.
+    public static let readOnlySystemPrompt = """
+        You are answering questions about the current directory, read-only.
+        You can read and search files. You can't change anything, run commands or use other tools: say what you would do instead.
+        """
+
+    /// The tools of a read-only session (`--read-only`): `read`, `search` and, with a store for long output, `read_output`.
+    /// They never write a file or run anything.
+    public static func readOnly(workspace: Workspace, outputStore: ToolOutputStore? = nil,
+                                shouldStop: @escaping @Sendable () -> Bool = { false }) -> [any Tool] {
+        [ReadTool(workspace: workspace), SearchTool(workspace: workspace, shouldStop: shouldStop)]
+            + (outputStore.map { [ReadOutputTool(store: $0)] } ?? [])
+    }
+
     /// The built-in model-facing tools for the standalone coding agent.
     public static func coding(
         workspace: Workspace,
@@ -401,12 +415,6 @@ public enum DefaultTools {
         #else
         return all(workspace: workspace, shouldStop: shouldStop) + [output]
         #endif
-    }
-
-    /// Tools that read and search the workspace and change nothing (`--read-only`): `read`, `search` and `read_output`.
-    public static func reading(workspace: Workspace, outputStore: ToolOutputStore,
-                               shouldStop: @escaping @Sendable () -> Bool = { false }) -> [any Tool] {
-        [ReadTool(workspace: workspace), SearchTool(workspace: workspace, shouldStop: shouldStop), ReadOutputTool(store: outputStore)]
     }
 
     /// The tool set for a workspace. The shell tool is absent on platforms

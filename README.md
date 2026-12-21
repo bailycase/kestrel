@@ -45,7 +45,7 @@ Run `kestrel providers --json` before creating a thread. The versioned `provider
 
 For live discovery, run `kestrel models ID --json` with `openai` (ChatGPT), `anthropic`, `openai-api`, `deepseek`, `kimi`, or a custom endpoint ID. For a custom catalog, set `HARNESS_BASE_URL` and `HARNESS_API_KEY` in that process. This command returns `{"version":1,"provider":"partner","models":[{"id":"org/model"}]}`. Compatible endpoints must support `GET /models` relative to their configured API root. If discovery is unavailable, allow manual model entry. Anthropic JSON discovery follows inference: it needs a nonempty `ANTHROPIC_API_KEY`. Supply a project-enabled Gemini model ID directly.
 
-Start `harness-rpc --provider ID --model MODEL` per thread. Model IDs are opaque; pass the provider separately. Use `--no-tools` for metadata-only clients or `--no-builtin-tools` for a host-supplied tool set.
+Start `harness-rpc --provider ID --model MODEL` per thread. Model IDs are opaque; pass the provider separately. Use `--no-tools` for metadata-only clients or `--no-builtin-tools` for a host-supplied tool set. `--read-only` keeps only reading and searching files: no shell, edits, subagents, MCP servers or host tools, as for a side question about a conversation.
 
 Kestrel uses [OpenAI's official open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source)
 and sends requests directly to the Responses API with server-side response
@@ -325,6 +325,8 @@ A host can also shape a run without owning the loop:
 A tool can return pictures beside its text (an MCP `image` block, such as a screenshot). They are saved with the result, shown to the host as `image` content, and sent to the model: inside the result where the API takes that, and as a user message after the tool results where it does not.
 
 `--copy-session <file> --to <dir> [--id <id>] [--cwd <folder>] [--move]` copies a saved conversation, with its transcript, under a new id or for a folder that moved, with no server running.
+
+A host can go on with a turn that was cut short, with no message invented. `get_state` says what a person's Continue would take as `checkpointRecovery`: `{"version":1,"checkpoint":{"token","failedEntryID"}}` when the newest reply failed or was stopped and the conversation ends with input the model hasn't answered, else `{"version":1,"refusal"}` (`recovery_busy`, `recovery_not_failed`, `recovery_consumed`, `recovery_uncertain_tool` for a tool call with no recorded result). `recover_checkpoint` with that `token` and an `operationID` runs it. After a restart, `get_restart_recovery` offers `{"checkpoint":{"token","fence","leafID"}}` for a turn the process ending cut short (`recovery_completed` when the model had answered), and `resume_session` runs it. Each continuation's receipt (`operationID`, `token`, `sessionID`, `state`: `accepted`, `settled` or `refused`) is synced to `<id>.harness-recovery` before any model call, so a repeated request answers with it and runs nothing; `get_recovery_operation` reads it back (`receipt` is null for one never taken). `get_capabilities` says `checkpointRecovery`.
 
 A host can serve its own tools. `register_tools` takes definitions of
 `{"name", "description", "parameters"}`. When the model calls one, the engine

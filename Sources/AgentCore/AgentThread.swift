@@ -492,6 +492,33 @@ public final class AgentThread: @unchecked Sendable {
         start([Entry(images.isEmpty ? .user(text) : .userImages(text: text, images: images))])
     }
 
+    /// Whether the conversation can go on where it stands with no new message (`resume`).
+    public enum Continuation: Sendable, Equatable {
+        /// A run or a compaction is in flight.
+        case busy
+        /// The model's last turn asked for tools whose results were never recorded: one may have run, and won't be run again.
+        case uncertainTool
+        /// The model answered last: there is nothing to go on with.
+        case complete
+        /// The conversation ends with input the model hasn't answered (a message, or tool results). `records` counts it.
+        case ready(records: Int)
+    }
+
+    public func continuation() -> Continuation {
+        lock.withLock {
+            if running || compacting { return .busy }
+            guard let last = history.last else { return .complete }
+            if case .assistant(let turn) = last { return turn.toolCalls.isEmpty ? .complete : .uncertainTool }
+            return .ready(records: history.count)
+        }
+    }
+
+    /// Goes on with the conversation where it stands, with no new message: a host's continuation of a turn that a failure, a
+    /// stop or the process ending cut short, or that another harness held at a boundary and handed over (`continuation()`
+    /// is `.ready`). Otherwise there is nothing to continue, and the stream says so with `.failed(.invalidInput)`.
+    public func resume() -> AsyncStream<ThreadEvent> { start([]) }
+
+    /// A run that starts with `first`, or that continues the conversation as it is when there is none.
     private func start(_ first: [Entry]) -> AsyncStream<ThreadEvent> {
         AsyncStream { continuation in
             lock.lock()
@@ -505,12 +532,18 @@ public final class AgentThread: @unchecked Sendable {
             runID = id
             stopRequested = false
             stopFlag.reset()
+            if first.isEmpty, history.last.map({ if case .assistant = $0 { false } else { true } }) != true {
+                lock.unlock()
+                continuation.yield(.failed(.invalidInput("there is nothing to continue: the conversation does not end with a message or a tool result")))
+                continuation.finish()
+                return
+            }
             history.append(contentsOf: first.compactMap(\.message))
             sink = continuation
             lock.unlock()
 
             Task {
-                // One pass per prompt: the caller's, then whatever was queued while
+                // One pass per prompt: the caller's (none when continuing), then whatever was queued while
                 // a run was in flight, or what the host carries it on with.
                 var prompt: [Entry]? = first
                 while let current = prompt {
