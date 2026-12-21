@@ -274,6 +274,57 @@ struct ChatGPTPlanTests {
         }
     }
 
+    @Test func responsesDeltasPreserveWireTextAndIgnoreToolFragments() throws {
+        var reader = ResponsesStream(scriptNames: [])
+        for padding in ["", String(repeating: "x", count: 5_000)] {
+            // Exercise both the token-sized path and the full decoder. Nested fields
+            // must never be mistaken for the event type or visible delta.
+            let line = #"data: {"metadata":{"type":"error","delta":"hidden"},"padding":"\#(padding)","delta":" \n\"café\" \ud83d\ude00 ","type":"response.output_text.delta"}"#
+            let events = try reader.consume(line)
+            guard case .textDelta(let text) = events.first else { throw FixtureError.unexpectedRequest }
+            #expect(events.count == 1 && text == " \n\"café\" 😀 ")
+        }
+        for line in [#"data:{"type":"response.refusal.delta","delta":"no"}"#,
+                     #"data:{"type":"response.refusal\u002edelta","delta":"no"}"#,
+                     #"data:\#u{2003}{"type":"response.refusal.delta","delta":"no"}"#] {
+            let refusal = try reader.consume(line)
+            guard case .textDelta("no") = refusal.first else { throw FixtureError.unexpectedRequest }
+        }
+        for line in ["event: response.completed", "data:  [DONE]  ",
+                     #"data: {"type":"response.output_text.delta","delta":42}"#,
+                     #"data: {"type":"response.function_call_arguments.delta","delta":"{}"}"#,
+                     #"data: {"type":"response.custom_tool_call_input.delta","delta":"script"}"#] {
+            let events = try reader.consume(line)
+            #expect(events.isEmpty && !reader.completed)
+        }
+        let final = try reader.consume("data: " + Self.completed([]))
+        guard case .done(_, let usage) = final.first else { throw FixtureError.unexpectedRequest }
+        #expect(reader.completed && usage?.inputTokens == 19 && usage?.outputTokens == 8 && usage?.cacheHitTokens == 5)
+        let trailing = try reader.consume(#"data:{"type":"response.output_text.delta","delta":"late"}"#)
+        #expect(trailing.isEmpty)
+    }
+
+    @Test func responsesErrorPayloadsCannotMasqueradeAsDeltas() throws {
+        for line in [#"data:{"type":"error","message":"response.output_text.delta","code":"context_length_exceeded"}"#,
+                     #"data:{"type":"error","error":{"type":"response.output_text.delta","code":"context_length_exceeded"}}"#] {
+            var reader = ResponsesStream(scriptNames: [])
+            do {
+                _ = try reader.consume(line)
+                Issue.record("Expected a context overflow")
+            } catch ProviderError.contextOverflow { }
+        }
+    }
+
+    @Test func responsesRejectMalformedFramesBeforeYieldingText() {
+        for line in [#"data: {"type":"response.output_text.delta","delta":"oops""#,
+                     #"data: {"type":"response.output_text.delta","delta":"oops","unused":"\q"}"#,
+                     #"data: {"type":"response.custom_tool_call_input.delta","unused":01}"#,
+                     #"data: {"delta":"oops"}"#, #"data: {"type":42}"#] {
+            var reader = ResponsesStream(scriptNames: [])
+            #expect(throws: ProviderError.self) { try reader.consume(line) }
+        }
+    }
+
     @Test func invalidCustomCallsFailBeforeDispatch() throws {
         for payload in [#""name":"shell","input":"x""#, #""name":"codemode","input":null"#,
                         #""name":"codemode","input":"x","status":"incomplete""#,
