@@ -56,6 +56,8 @@ struct Server {
     let hostCommands = HostCommands()
     /// The system prompt without what the host adds (`set_instructions`).
     let basePrompt: String
+    /// What the host adds to it, by section (`set_instructions`).
+    let instructions = InstructionSections()
     let providerID: String
     /// The provider as the host names it (`--provider-label`): what models and messages say, and what `set_model` takes.
     let providerLabel: String
@@ -344,9 +346,11 @@ struct Server {
             respond(id: id, command: "context_message", data: ["delivery": disposition == "queued" ? "queued" : "added"])
             return
         case "set_instructions":
-            // What the host adds to the system prompt, for the runs that start after this.
+            // What the host adds to the system prompt, for the runs that start after this. Each `section` (one unnamed by
+            // default) replaces only itself, so the host's parts (a Project's live context, a goal) never overwrite each other.
             let text = (raw["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            thread.setSystemPrompt(text.isEmpty ? basePrompt : basePrompt + "\n\n" + text)
+            let added = instructions.set(raw["section"] as? String ?? "", text)
+            thread.setSystemPrompt(added.isEmpty ? basePrompt : basePrompt + "\n\n" + added)
             respond(id: id, command: "set_instructions")
             return
         case "tool_response":
@@ -1597,4 +1601,19 @@ final class PendingInput: @unchecked Sendable {
         set { lock.withLock { owner = newValue } }
     }
     var value: Bool { thread?.hasPendingInput ?? false }
+}
+
+/// The host's instructions by section (`set_instructions`). They join in the order of their names, the unnamed one
+/// first, so the same sections always make the same prompt, byte for byte (prompt caching).
+final class InstructionSections: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sections: [String: String] = [:]
+
+    /// Sets `section` to `text` (empty removes it) and returns every section, joined.
+    func set(_ section: String, _ text: String) -> String {
+        lock.withLock {
+            sections[section] = text.isEmpty ? nil : text
+            return sections.keys.sorted().compactMap { sections[$0] }.joined(separator: "\n\n")
+        }
+    }
 }

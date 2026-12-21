@@ -1301,9 +1301,15 @@ def check_host_gate_instructions_and_commands(binary, directory, timeout):
             require(first[-1]["content"] == "Say hello to Ada.", f"the template was not expanded: {first[-1]['content']!r}")
             require(server.wait_settled(timeout, aborted=False), "the first run did not settle")
 
+            # Named sections replace only themselves: a goal's words and a Project's context never overwrite each other.
+            require(server.call({"type": "set_instructions", "section": "project", "text": "PROJECT: ship it."})["success"], "section refused")
+            require(server.call({"type": "set_instructions", "section": "goal", "text": "GOAL: green tests."})["success"], "section refused")
+            require(server.call({"type": "set_instructions", "section": "goal", "text": "GOAL: all green."})["success"], "section refused")
             require(server.call({"type": "set_tool_gate", "enabled": True, "tools": ["shell"]})["success"], "gate refused")
             require(server.call({"type": "prompt", "message": "run it"})["success"], "prompt refused")
-            seen.get(timeout=timeout)
+            system = seen.get(timeout=timeout)[0]["content"]
+            require("HOST RULE: be brief." in system and "GOAL: all green." in system and "PROJECT: ship it." in system
+                    and "green tests" not in system and system.index("GOAL") < system.index("PROJECT"), f"sections were {system!r}")
             asked = gate_request(server)
             require(asked["toolName"] == "shell" and asked["toolCallId"] == "gated"
                     and asked["arguments"]["command"] == "printf original", f"gate asked {asked!r}")

@@ -286,14 +286,17 @@ read session files directly need to support Kestrel's `.harness-session` format.
 ```
 
 Flags: `--session-dir`, `--session-id`, `--cwd`, `--model`, `--thinking`,
-`--skills <dir>`, `--subagents`, `--mcp "<command>"`, `--system-prompt-file`,
-`--append-system-prompt-file`.
+`--skills <dir>`, `--prompts <dir>`, `--subagents`, `--mcp "<command>"`, `--system-prompt-file`,
+`--append-system-prompt-file`, `--read-only`, `--trim-context`, `--compact-at`, `--context-window`,
+`--describe-images`, `--seed-history`, `--child`, `--tools`, `--seed-messages`.
 
 Commands: `prompt`, `abort`, `steer`, `follow_up`, `clear_queue`, `get_state`,
 `get_messages`, `get_session_stats`, `get_available_thinking_levels`,
 `get_available_models`, `set_model`, `set_thinking_level`, `set_auto_compaction`,
-`compact`, `get_commands`, `register_tools`, `tool_response`, `tool_output`, `context_message`,
-`get_capabilities`, `fork_session`, `hold_at_boundary`, `get_restart_recovery`, `recover_checkpoint`,
+`compact`, `get_commands`, `register_tools`, `tool_response`, `tool_output`,
+`get_capabilities`, `fork_session`, `set_instructions`, `set_tool_gate`, `set_settle_gate`, `set_input_gate`,
+`custom_message`, `context_message`, `register_commands`, `set_hidden_tools`, `complete`, `set_context_trim`,
+`set_compaction`, `set_image_describer`, `hold_at_boundary`, `get_restart_recovery`, `recover_checkpoint`,
 `resume_session`, `get_recovery_operation`.
 
 Use `--session-dir DIR --session-id ID` to persist or reopen a native journal.
@@ -312,18 +315,18 @@ By default host tools cannot be called from scripts. To expose one, register it 
 
 A host can also shape a run without owning the loop:
 
-- `set_instructions` with `text` adds the host's instructions to the system prompt of the runs that start after it.
-- `context_message` with `content` (and optionally `customType`, `details`, `display`) adds context the model reads from then on without starting a turn, as pi's `sendMessage` without `triggerTurn` does: on an idle thread it joins now (`{"delivery":"added"}`); during a run it joins after the next tool batch, or as the run ends (`"queued"`), and never asks for another model request. It is saved and shown to the host as a `custom` message (`message_start`/`message_end`, and in `get_messages`), hidden unless `display`.
+- `set_instructions` with `text` adds the host's instructions to the system prompt of the runs that start after it. With a `section` name it replaces only that section, so separate parts of a host (a Project's live context, a goal) never overwrite each other; sections join in the order of their names, the unnamed one first, so the same sections always make the same prompt.
+- `custom_message` adds a host message to the conversation, as a pi extension's `sendMessage` does: `customType`, `content`, `display` (default true), `details`, and `context: false` for one the model doesn't read (shown only). On an idle thread it joins now (`{"disposition":"appended"}`), or with `triggerTurn` starts a run (`"started"`). During a run it waits (`"queued"`) as `deliverAs` says: `steer` (the default) joins with the person's steering, after the next tool batch or after the final answer, where the run takes another turn to read it; `context` joins after the next tool batch, or as the run ends, and never asks for another model request; `followUp` joins once the run settles, in a run of its own with `triggerTurn`. It is saved and shown to the host as a `custom` message (`message_start`/`message_end`, and in `get_messages`), hidden unless `display`.
+- `context_message` with `content` (and optionally `customType`, `details`, `display`, default false) is `custom_message` with `deliverAs: "context"`, as 0.1.13 named it; it answers `{"delivery":"added"}` or `"queued"`.
 - `--prompts <dir>` (repeatable) makes each `*.md` file a slash command: `/name args` is replaced by the file's body, with `$1`…`$9`, `$@` and `$ARGUMENTS` filled in. `--skills <dir>` is repeatable too, and `/skill:<name>` loads a skill. `get_commands` lists both.
 - `set_tool_gate` with `enabled` (and optionally `tools`, a list of names) makes the engine ask before a tool call runs. It writes `{"type":"tool_gate_request","id","toolCallId","toolName","arguments"}` and waits for `{"type":"tool_gate_response","id","action":"allow"|"deny","reason","arguments"}`. `allow` may carry replacement arguments; `deny` gives the model the reason as the call's result. No answer within the host tool timeout denies the call.
   With `"results":true` it also writes `tool_result_request` after each gated call (Codemode's own calls included) and the host's `tool_result_response` may change what the model reads of the result.
 - `set_settle_gate` asks the host (`settle_gate_request`) before a run settles; a `settle_gate_response` with `messages` carries the run on with them. `set_input_gate` asks (`input_gate_request`) before a prompt is taken; the answer may take it itself (`"action":"handled"`), replace its text, or add messages before it. No answer within the host tool timeout leaves Kestrel doing what it would alone.
-- `custom_message` posts a host message into the conversation (`display`, `content`, `customType`); `triggerTurn` starts a run with it.
 - `register_commands` lists the host's own slash commands in `get_commands`; a prompt starting with one reaches the host instead of the model. `set_hidden_tools` keeps named tools out of the next run's requests.
 - `complete` asks the thread's model for one reply outside the conversation (`prompt`, `systemPrompt`, optional `model` and `tools`), for a title or summary.
 - `set_context_trim` (or `--trim-context`) keeps old tool output out of what the model is sent: huge results are clipped, and once the context passes a share of the window the oldest results and long tool arguments are cleared in one batch, remembered beside the session. `set_compaction` with `percent` (or `--compact-at`, with `--context-window`) sets when a run compacts.
 - `set_image_describer` with `candidates` (`{provider, model}`), or `--describe-images <provider>:<model>`, sends a model that can't view images another model's description of each one; the conversation keeps the image.
-- `--read-only` offers only `read`, `search` and `read_output`, with no MCP servers, subagents or host tools.
+- `--read-only` (a host's side question) offers only `read`, `search` and `read_output`, with a prompt that says so: no shell, edits, MCP servers, subagents or host tools.
 
 `get_capabilities` reports each of these.
 
@@ -343,9 +346,11 @@ A host can move a conversation between Kestrel and another harness, mid-run incl
 - `--seed-history <file>` takes another harness's conversation into the session before serving it: a JSON object with `messages`, the conversation in the shape `get_messages` answers (`user`, `assistant`, `toolResult`, `custom`, `branchSummary`, `compactionSummary`, `bashExecution`, each with its millisecond `timestamp`), and optionally `context`, what that harness last gave its model. Only messages newer than the session's newest are added, so a seed given twice changes nothing and a conversation coming back adds only what was said elsewhere. Reasoning another provider sealed for itself (signatures, encrypted or redacted reasoning) is dropped; tool call ids a provider can't take are renamed alike in the call and its result.
 - The other harness continues the held conversation without a new message through `get_restart_recovery` and `resume_session`, as above.
 
+A host can run a Kestrel thread as a helper another agent started (`--child`). It gets `shepherd_parent_message`, to report to or ask its parent, and `wait`, which waits on a file, a process or a pattern and returns early when the parent writes; a shell command that sleeps a minute or more is refused. `--tools a,b,c` limits the built-in tools to the profile's, and the tools it has are reported once at start as `{"type":"extension_ui_request","method":"notify","message":"{\"shepherdChildTools\":[…]}"}`. The prompts `/shepherd-child-pause` and `/shepherd-child-continue` hold the run before its next model request and let it go. `--seed-messages <file>` starts a new session from the parent's messages (one JSON message per line, read as `--seed-history` reads them), cut before the first tool call that has no result. `get_capabilities` says `child`.
+
 A host can serve its own tools. `register_tools` takes definitions of
 `{"name", "description", "parameters"}`. When the model calls one, the engine
-writes `{"type":"tool_request","id","toolName","arguments"}` and waits for the
+writes `{"type":"tool_request","id","toolName","arguments","toolCallId"}` (the model's call it answers) and waits for the
 host's `{"type":"tool_response","id","content","isError"}` before continuing.
 `content` is a string, or MCP-style blocks (`{"type":"text","text"}` and
 `{"type":"image","data","mimeType"}`), so a host tool can return a screenshot as an
