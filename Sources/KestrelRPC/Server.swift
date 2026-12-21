@@ -49,6 +49,8 @@ struct Server {
     let bridge: HostToolBridge
     let gate: HostGate
     let hooks: HostHooks
+    /// Image describers for `<provider>:<model>` entries (`set_image_describer`).
+    let describers: @Sendable ([(provider: String, model: String)]) -> ImageDescriber?
     /// Prompts in the order they came, while the host is asked about each (`set_input_gate`).
     let inputLane = SerialLane()
     let hostCommands = HostCommands()
@@ -176,7 +178,7 @@ struct Server {
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
                 "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "toolResultGate": true,
-                "settleGate": true, "inputGate": true, "customMessages": true, "complete": true, "hostCommands": true, "hiddenTools": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "settleGate": true, "inputGate": true, "customMessages": true, "complete": true, "hostCommands": true, "hiddenTools": true, "contextTrim": true, "compaction": true, "imageDescriber": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -214,6 +216,31 @@ struct Server {
             return
         case "tool_result_response", "settle_gate_response", "input_gate_response":
             hooks.respond(id: id ?? "", raw)
+            return
+        case "set_context_trim":
+            // Trim old tool output from the next run on; `limits` is "clip,trigger,target,keep,gap".
+            if HostHooks.flag(raw["enabled"]) == false { thread.setContextTrim(nil) }
+            else {
+                let limits = (raw["limits"] as? String).map(ContextTrim.Limits.init) ?? ContextTrim.Limits()
+                thread.setContextTrim(ContextTrim(limits: limits, file: ContextTrim.file(beside: sessionFile)))
+            }
+            respond(id: id, command: "set_context_trim")
+            return
+        case "set_compaction":
+            // Compact once the context holds `percent` of the window (`window` when the host knows it), from the next run.
+            let window = (raw["contextWindow"] as? Int).flatMap { $0 > 0 ? $0 : nil } ?? contextWindow
+            let percent = (raw["percent"] as? Int).flatMap { (10...95).contains($0) ? $0 : nil } ?? 75
+            thread.setContext(window: window, compaction: CompactionPolicy(thresholdTokens: window * percent / 100, keepRecentMessages: 4))
+            respond(id: id, command: "set_compaction")
+            return
+        case "set_image_describer":
+            // `candidates`: `{provider, model}` each, tried in order; none sends pictures as they are.
+            let wanted = (raw["candidates"] as? [[String: Any]] ?? []).compactMap { entry -> (provider: String, model: String)? in
+                guard let provider = entry["provider"] as? String, let model = entry["model"] as? String, !provider.isEmpty, !model.isEmpty else { return nil }
+                return (provider, model)
+            }
+            thread.setImageDescriber(describers(wanted))
+            respond(id: id, command: "set_image_describer")
             return
         case "set_hidden_tools":
             thread.setHiddenTools(Set(raw["names"] as? [String] ?? []))
@@ -892,6 +919,16 @@ struct Launch {
     var thinking: String?
     var maxTurns: Int?
     var compactAfter: Int?
+    /// `--compact-at <percent>`: compact once the context holds this share of the window.
+    var compactAtPercent: Int?
+    /// `--context-window <tokens>`: the model's window, when the host knows it better than Kestrel's catalog.
+    var contextWindow: Int?
+    /// `--trim-context [clip,trigger,target,keep,gap]`: keep old tool output out of what the model is sent.
+    var trimContext: ContextTrim.Limits?
+    /// `--describe-images <provider>:<model>` (repeatable): who describes pictures for a model that can't view them.
+    var describers: [(provider: String, model: String)] = []
+    /// `--read-only`: tools that read and search and change nothing; no MCP servers, no host tools.
+    var readOnly = false
     var hostToolTimeout: Double = 120
     var systemPrompt: String?
     /// A host's own instructions, after the built-in or replaced prompt.
@@ -969,6 +1006,20 @@ struct Launch {
                 if let raw = next("--host-tool-timeout"), let value = Double(raw) { launch.hostToolTimeout = value }
             case "--compact-after":
                 if let raw = next("--compact-after"), let value = Int(raw) { launch.compactAfter = value }
+            case "--compact-at":
+                if let raw = next("--compact-at"), let value = Int(raw), (10...95).contains(value) { launch.compactAtPercent = value }
+            case "--context-window":
+                if let raw = next("--context-window"), let value = Int(raw), value > 0 { launch.contextWindow = value }
+            case "--trim-context":
+                launch.trimContext = ContextTrim.Limits()
+            case "--read-only": launch.readOnly = true
+            case "--describe-images":
+                if let raw = next("--describe-images"), let colon = raw.firstIndex(of: ":"), colon > raw.startIndex,
+                   raw.index(after: colon) < raw.endIndex {
+                    launch.describers.append((String(raw[..<colon]), String(raw[raw.index(after: colon)...])))
+                }
+            case "--trim-limits":
+                if let raw = next("--trim-limits") { launch.trimContext = ContextTrim.Limits(raw) }
             case "--system-prompt-file":
                 guard let file = next("--system-prompt-file"), let text = try? String(contentsOfFile: file, encoding: .utf8), !text.isEmpty else { optionError("cannot read system prompt file") }
                 launch.systemPrompt = text
@@ -998,6 +1049,8 @@ struct Launch {
         if noSession { launch.sessionDirectory = nil }
         if noSkills || launch.noTools { launch.skillsDirectories = [] }
         if launch.noBuiltins { launch.subagents = false; launch.mcpCommands = [] }
+        // Reading only: nothing that could act on anything, an MCP server's tools included.
+        if launch.readOnly { launch.subagents = false; launch.mcpCommands = [] }
         if let speed = launch.speed, !ServiceTierSetting.tiers.contains(speed) {
             optionError("--speed takes standard or fast")
         }
@@ -1167,6 +1220,22 @@ public enum KestrelServer {
         }
     }
 
+    /// A provider for describing pictures (`--describe-images`), set up as a launch for `id` would be: the ChatGPT
+    /// account, Anthropic's helper or key, or a keyed endpoint. Nil when it isn't set up here.
+    static func describerProvider(_ id: String, apiKeys: [String: String]) -> (any ChatProvider)? {
+        #if os(macOS)
+        if id == "openai" { return OpenAIResponsesProvider(account: ChatGPTAccount(), speed: ServiceTierSetting(fast: false)) }
+        #endif
+        let environment = ProcessInfo.processInfo.environment
+        guard let route = try? ProviderRoute(name: id, base: nil, key: nil, environment: environment) else { return nil }
+        let key = route.trustedKey(from: apiKeys) ?? route.key
+        #if os(macOS)
+        if route.id == "anthropic", key.isEmpty { return AnthropicProvider() }
+        #endif
+        guard !key.isEmpty || route.id == "gemini" else { return nil }
+        return OpenAIProvider(baseURL: route.endpoint, apiKey: key, providerID: route.id)
+    }
+
     /// `apiKeys` maps a provider ID to a key the host read itself, for example from the Keychain. They stay in this
     /// process: never in the environment or arguments. A key is used only for `anthropic`, `openai-api`, `kimi` or
     /// `deepseek` at their own fixed endpoints, and a launch's own `--api-key` or `--base-url` keeps priority.
@@ -1216,7 +1285,9 @@ public enum KestrelServer {
         let stop = StopFlag()
         let skills = SkillCatalog.discover(in: launch.skillsDirectories)
         let toolOutputs = ToolOutputStore.standard
-        var tools: [any Tool] = launch.noBuiltins ? [] : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+        var tools: [any Tool] = launch.noBuiltins ? [] : launch.readOnly
+            ? DefaultTools.reading(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+            : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
         if !skills.isEmpty {
             tools.append(SkillTool(skills: skills))
         }
@@ -1288,8 +1359,8 @@ public enum KestrelServer {
             for client in mcpClients { client.close() }
             for client in mcpRemotes { client.close() }
         }
-        let contextWindow = ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000
-        let compactAfter = launch.compactAfter ?? (contextWindow * 3 / 4)
+        let contextWindow = launch.contextWindow ?? ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000
+        let compactAfter = launch.compactAfter ?? launch.compactAtPercent.map { contextWindow * $0 / 100 } ?? (contextWindow * 3 / 4)
         let basePrompt = [launch.systemPrompt ?? (launch.noBuiltins ? "" : DefaultTools.codingSystemPrompt), launch.appendedPrompt ?? "", SkillCatalog.promptSection(skills)]
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
@@ -1307,6 +1378,19 @@ public enum KestrelServer {
             stopFlag: stop
         )
 
+        thread.setContext(window: contextWindow, compaction: nil)
+        let describers: @Sendable ([(provider: String, model: String)]) -> ImageDescriber? = { [launch, provider] wanted in
+            let candidates = wanted.compactMap { entry -> ImageDescriber.Candidate? in
+                let serving = entry.provider == (launch.providerID ?? "deepseek") || entry.provider == launch.providerLabel
+                    ? provider : describerProvider(entry.provider, apiKeys: apiKeys)
+                return serving.map { ImageDescriber.Candidate(provider: $0, model: entry.model, label: "\(entry.provider)/\(entry.model)") }
+            }
+            return candidates.isEmpty ? nil : ImageDescriber(candidates: candidates, file: ImageDescriber.file(beside: session?.url))
+        }
+        thread.setImageDescriber(describers(launch.describers))
+        if let limits = launch.trimContext {
+            thread.setContextTrim(ContextTrim(limits: limits, file: ContextTrim.file(beside: session?.url)))
+        }
         let out = Output()
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
@@ -1318,15 +1402,16 @@ public enum KestrelServer {
             bridge: bridge,
             gate: gate,
             hooks: hooks,
+            describers: describers,
             basePrompt: basePrompt,
             providerID: launch.providerID ?? "deepseek",
             providerLabel: launch.providerLabel ?? launch.providerID ?? "deepseek",
             useAnthropicHelper: launch.useAnthropicHelper,
-            allowHostTools: !launch.noTools,
+            allowHostTools: !launch.noTools && !launch.readOnly,
             commands: Commands(skills: skills, templates: Commands.templates(in: launch.promptDirectories)),
             sessionID: launch.sessionID,
             sessionFile: sessionFile,
-            contextWindow: ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000,
+            contextWindow: contextWindow,
             maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000,
             speed: speed
         ).run()

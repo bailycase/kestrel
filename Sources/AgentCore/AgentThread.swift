@@ -162,6 +162,11 @@ public final class AgentThread: @unchecked Sendable {
     /// typed steering. The loop emits them in that order, so each is relabelled as it passes.
     private var relabel: [HostMessage?] = []
     private var settleGate: SettleGate?
+    private var contextTrim: ContextTrim?
+    private var imageDescriber: ImageDescriber?
+    private var trimGeneration = 0
+    private var contextWindow = 1_000_000
+    private var compactionPolicy: CompactionPolicy?
     /// Tools kept from the model for now (`setHiddenTools`): registered, but not offered.
     private var hiddenTools: Set<String> = []
     /// The live stream of the run in flight, so input from another task can report
@@ -245,6 +250,30 @@ public final class AgentThread: @unchecked Sendable {
         lock.withLock {
             hiddenTools = names
             appendOnlyProvider = nil
+        }
+    }
+
+    /// Keeps old tool output out of what the model is sent from the next run on (`ContextTrim`); nil sends it whole.
+    public func setContextTrim(_ trim: ContextTrim?) {
+        lock.withLock {
+            contextTrim = trim
+            appendOnlyProvider = nil
+        }
+    }
+
+    /// Who describes pictures for the model from the next run on, when it can't view them; nil sends them as they are.
+    public func setImageDescriber(_ describer: ImageDescriber?) {
+        lock.withLock {
+            imageDescriber = describer
+            appendOnlyProvider = nil
+        }
+    }
+
+    /// The model's context window, for trimming and compaction, and when to compact (nil keeps the launch's).
+    public func setContext(window: Int, compaction: CompactionPolicy?) {
+        lock.withLock {
+            contextWindow = window
+            if let compaction { compactionPolicy = compaction }
         }
     }
 
@@ -477,10 +506,18 @@ public final class AgentThread: @unchecked Sendable {
                             .forAppendOnlyRun(reusing: appendOnlyProvider)
                         var config = AgentConfig(
                             model: modelID, systemPrompt: systemPrompt, maxTurns: maxTurns,
-                            thinkingLevel: thinking, compaction: autoCompaction ? compaction : nil,
+                            contextWindow: contextWindow,
+                            thinkingLevel: thinking, compaction: autoCompaction ? (compactionPolicy ?? compaction) : nil,
                             outputStore: outputStore
                         )
                         config.toolGate = toolGate
+                        config.contextTrim = contextTrim
+                        config.imageDescriber = imageDescriber
+                        // A batch moved the boundary since the last run: its requests are no longer this one's prefix.
+                        if let trim = contextTrim, trim.generation != trimGeneration {
+                            trimGeneration = trim.generation
+                            appendOnlyProvider = (provider as? any RunScopedChatProvider)?.forAppendOnlyRun(reusing: nil)
+                        }
                         let offered = hiddenTools.isEmpty ? self.tools : self.tools.filter { !hiddenTools.contains($0.name) }
                         return (history, config, offered, appendOnlyProvider)
                     }
@@ -594,6 +631,7 @@ public final class AgentThread: @unchecked Sendable {
         let after = Compactor.estimatedTokens(result.messages)
         if !result.summary.isEmpty { try session?.checkpoint(result.messages) }
         replaceHistory(result.messages)
+        lock.withLock { contextTrim }?.reset()
         setContextTokens(after)
         return CompactOutcome(
             summary: result.summary.isEmpty

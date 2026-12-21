@@ -23,6 +23,10 @@ public struct AgentConfig: Sendable {
     public var outputLimitBytes: Int
     /// Asked before each tool call runs; nil runs every call.
     public var toolGate: ToolGate?
+    /// Keeps old tool output out of what the model is sent (`ContextTrim`); nil sends the conversation whole.
+    public var contextTrim: ContextTrim?
+    /// Turns pictures into words for a model that can't view them (`ImageDescriber`); nil sends them as they are.
+    public var imageDescriber: ImageDescriber?
     package var streamsToolOutput = true
     package var recordTurnTimings = false
     // Called for each actual summary request, even if its result is discarded.
@@ -396,10 +400,18 @@ public enum AgentLoop {
                 }
             }
 
+            var sent = conversation
+            if let trim = config.contextTrim {
+                let trimmed = trim.request(conversation, window: config.contextWindow)
+                // A batch rewrote earlier messages: what was sent before is no longer this request's prefix.
+                if trimmed.moved { runProvider = scopedProvider?.forAppendOnlyRun() ?? provider }
+                sent = trimmed.messages
+            }
+            if let describer = config.imageDescriber { sent = await describer.describing(sent) }
             var request = ChatRequest(
                 model: config.model,
                 systemPrompt: config.systemPrompt,
-                messages: conversation,
+                messages: sent,
                 tools: definitions,
                 thinkingLevel: config.thinkingLevel
             )
@@ -445,6 +457,7 @@ public enum AgentLoop {
                                 stats.outputTokens += usage.outputTokens
                                 stats.cacheHitTokens += usage.cacheHitTokens
                                 stats.contextTokens = usage.inputTokens
+                                config.contextTrim?.observe(promptTokens: usage.inputTokens)
                                 config.traceChatUsage?(usage)
                             }
                             break events
@@ -526,6 +539,7 @@ public enum AgentLoop {
                         runProvider = scopedProvider?.forAppendOnlyRun() ?? provider
                         stats.contextTokens = reduced
                         stats.compactions += 1
+                        config.contextTrim?.reset()
                         failure = nil
                         emit(.compactionFinished(tokensAfter: reduced, context: conversation))
                         continue
@@ -671,7 +685,7 @@ public enum AgentLoop {
                         emit(.toolStarted(call))
                         traceTool?(index, call.name)
                         let started = traceTools ? clock.now : nil
-                        result = await perform(call, arguments: arguments, tools: tools, gate: config.toolGate,
+                        result = await perform(call, arguments: arguments, tools: tools, gate: config.toolGate, trimsContext: config.contextTrim != nil,
                                                parallelLanes: parallelLanes, streamsToolOutput: streamsToolOutput,
                                                emit: emit)
                         duration = started.map { clock.now - $0 }
@@ -767,6 +781,7 @@ public enum AgentLoop {
                     runProvider = scopedProvider?.forAppendOnlyRun() ?? provider
                     stats.contextTokens = reduced
                     stats.compactions += 1
+                    config.contextTrim?.reset()
                     checkpoint = conversation
                 }
                 emit(.compactionFinished(tokensAfter: stats.contextTokens, context: checkpoint))
@@ -795,6 +810,7 @@ public enum AgentLoop {
         arguments: JSONValue?,
         tools: [any Tool],
         gate: ToolGate? = nil,
+        trimsContext: Bool = false,
         parallelLanes: Int,
         streamsToolOutput: Bool,
         emit: @escaping @Sendable (AgentEvent) -> Void
@@ -813,6 +829,9 @@ public enum AgentLoop {
         context.parentCallID = call.id
         do {
             var arguments = try arguments ?? call.parsedArguments()
+            if trimsContext, let path = ContextTrim.placeholder(in: arguments) {
+                return (.error(ContextTrim.refusal(tool: call.name, path: path)), .error)
+            }
             if let gate {
                 switch await gate.decide(call, arguments) {
                 case .allow(let replaced): if let replaced { arguments = replaced }
