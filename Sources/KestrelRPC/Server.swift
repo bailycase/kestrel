@@ -1382,10 +1382,40 @@ public enum KestrelServer {
         return OpenAIProvider(baseURL: route.endpoint, apiKey: key, providerID: route.id)
     }
 
+    /// A host may serve `@host:<model>` image descriptions using its own credentials and transport.
+    /// Inputs are the selected model, system instruction, contextual prompt, base64 data and MIME type.
+    /// Return nil on failure and honor task cancellation. No session or tools are passed to the host.
+    public typealias HostImageDescriber = @Sendable (String, String, String, String, String) async -> String?
+
+    private struct HostReader: ChatProvider {
+        let describe: HostImageDescriber
+
+        func stream(_ request: ChatRequest) -> AsyncThrowingStream<ProviderEvent, Error> {
+            AsyncThrowingStream { continuation in
+                let task = Task {
+                    defer { continuation.finish() }
+                    guard case .userImages(let prompt, let images) = request.messages.first, let image = images.first,
+                          let words = await describe(request.model, request.systemPrompt ?? "", prompt, image.data, image.mimeType)
+                    else { return }
+                    continuation.yield(.done(turn: AssistantTurn(text: words), usage: nil))
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+        }
+    }
+
+    static func imageProvider(_ id: String, primaryID: String, primary: any ChatProvider,
+                              host: HostImageDescriber?, resolve: (String) -> (any ChatProvider)?) -> (any ChatProvider)? {
+        if id == "@host" { return host.map { HostReader(describe: $0) } }
+        // A display label may name another provider (e.g. openai-api labelled openai).
+        return id == primaryID ? primary : resolve(id)
+    }
+
     /// `apiKeys` maps a provider ID to a key the host read itself, for example from the Keychain. They stay in this
     /// process: never in the environment or arguments. A key is used only for `anthropic`, `openai-api`, `kimi` or
     /// `deepseek` at their own fixed endpoints, and a launch's own `--api-key` or `--base-url` keeps priority.
-    public static func main(arguments: [String], apiKeys: [String: String] = [:]) async -> Never {
+    public static func main(arguments: [String], apiKeys: [String: String] = [:],
+                            hostImageDescriber: HostImageDescriber? = nil) async -> Never {
         #if os(macOS)
         if isWorkerLaunch(arguments) { CodemodeWorker.run() }
         if arguments == ["--list-models"] { await listModels(apiKeys: apiKeys) }
@@ -1558,8 +1588,8 @@ public enum KestrelServer {
         thread.setContext(window: contextWindow, compaction: nil)
         let describers: @Sendable ([(provider: String, model: String)]) -> ImageDescriber? = { [launch, provider] wanted in
             let candidates = wanted.compactMap { entry -> ImageDescriber.Candidate? in
-                let serving = entry.provider == (launch.providerID ?? "deepseek") || entry.provider == launch.providerLabel
-                    ? provider : describerProvider(entry.provider, apiKeys: apiKeys)
+                let serving = imageProvider(entry.provider, primaryID: launch.providerID ?? "deepseek", primary: provider,
+                                            host: hostImageDescriber) { describerProvider($0, apiKeys: apiKeys) }
                 return serving.map { ImageDescriber.Candidate(provider: $0, model: entry.model, label: "\(entry.provider)/\(entry.model)") }
             }
             return candidates.isEmpty ? nil : ImageDescriber(candidates: candidates, file: ImageDescriber.file(beside: session?.url))
