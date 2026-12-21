@@ -59,7 +59,7 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool, GatedScriptTool {
         Use await for dependencies and Promise.all or Promise.allSettled for independent reads.
         Combine reads, checks and exact edits in one script when possible. Throw on unexpected input before writing.
         Calls return text or reject on errors. Use text(value), console.log, or return to show only what matters.
-        No direct filesystem, process, network, or timer APIs. \(tools["shell"] == nil ? "Use shell separately for builds and tests." : "Prefer one script for multi-step work: await parallel reads, await tools.shell({command}), then edit or verify. Use top-level shell for long commands; scripts default to 30s.")
+        No direct filesystem, process, network, or timer APIs. \(tools["shell"] == nil ? "Use top-level shell for commands. You can issue it alongside codemode in one turn; later calls still run if an earlier call fails." : "Prefer one script for multi-step work: await parallel reads, await tools.shell({command}), then edit or verify. Use top-level shell for long commands; scripts default to 30s.")
         """ + "\n" + tools.keys.sorted().compactMap { name in signatures[name].map { "tools." + $0 } ?? "tools.\(name)(args) — see registered \(name) tool" }.joined(separator: "\n")
     }
     public var parameters: JSONValue {

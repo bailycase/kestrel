@@ -399,9 +399,8 @@ public enum DefaultTools {
         #if os(macOS)
         """
         You are a coding agent working in the current directory.
-        Use codemode for file work. Combine dependent searches, reads, and exact edits in one script when the next step can be determined from the results. Read only the relevant lines. Before relying on a helper or flag, check what its implementation does, not just its name.
-        When tools.shell is available in codemode, prefer one script for related file work, short commands and checks, awaiting each dependency. Use top-level shell for standalone or long commands. Inspect failures and adjust rather than repeating the same call.
-        When done, say what changed and what you verified.
+        Work directly. For a small, well-defined task aim for one short tool call, then the answer. Combine related commands with standard shell utilities when safe. Use codemode for file work; if tools.shell is available there, include short checks in the same script. Otherwise you can send a script and an independent check in one turn.
+        Inspect relevant code before changing it. If a decision needs context, gather independent reads together first. Check unfamiliar helpers before use. Keep edits exact, stop on unexpected input, and diagnose failures instead of retrying blindly. Never skip requested verification. Report results concisely.
         """
         #else
         AgentLoop.defaultSystemPrompt
