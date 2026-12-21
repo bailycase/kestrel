@@ -38,6 +38,8 @@ public enum MCPError: Error, Sendable, CustomStringConvertible {
     case connectionClosed(String)
     /// A message arrived that was not a usable JSON-RPC response.
     case malformedMessage(String)
+    /// A server its host signs in to refused it, and only a new sign-in helps (`MCPAuthorization`): what to tell the model.
+    case signInRequired(String)
 
     public var description: String {
         switch self {
@@ -46,6 +48,7 @@ public enum MCPError: Error, Sendable, CustomStringConvertible {
         case .timeout(let message): "MCP request timed out: \(message)"
         case .connectionClosed(let message): "MCP connection closed: \(message)"
         case .malformedMessage(let message): "malformed MCP message: \(message)"
+        case .signInRequired(let message): message
         }
     }
 }

@@ -33,6 +33,9 @@ public struct MCPToolAdapter: Tool {
         } catch MCPError.serverError(let code, let message) where code == MCPClient.toolErrorCode {
             // The tool ran and said it failed: the model reads what it said, as it reads any tool's error.
             return .error(message)
+        } catch MCPError.signInRequired(let message) {
+            // The server needs its host to sign in again: the model reads what to do, as pi's thread reads it.
+            return .error(message)
         } catch {
             return .error("Error: MCP tool \(remoteName) failed: \(error)")
         }

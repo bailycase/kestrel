@@ -2,7 +2,9 @@ import Foundation
 
 /// One `--mcp` value, read: a command line split on spaces, a JSON array of words, or a JSON object that names a
 /// server, `{"name","command":[…],"env":{…},"cwd"}` (stdio) or `{"name","url","headers":{…}}` (Streamable HTTP), either
-/// with an optional `"tools":[…]` allow-list and `"timeout"` in seconds.
+/// with an optional `"tools":[…]` allow-list and `"timeout"` in seconds. A named Streamable HTTP server with `"auth":"host"`
+/// is one the host signs in to: Kestrel asks the host for each request's `Authorization` (`HostSignIns`) and holds no
+/// refresh token or sign-in of its own.
 ///
 /// A named server's `url`, and its `env` and `headers` values, may hold `${NAME}`, or `${NAME:-fallback}`, which are expanded from this
 /// process's environment at launch, so a host can hand a secret over in the environment rather than on the command line.
@@ -25,6 +27,8 @@ struct MCPServerSpec: Equatable {
     var tools: Set<String>?
     /// How long one request may take, in place of `--mcp-timeout`.
     var timeout: Double?
+    /// The host signs it in (`"auth":"host"`).
+    var hostSignIn = false
 
     /// What a problem calls the server: its name, never its command or address, which may hold a token.
     static func label(_ raw: String) -> String {
@@ -77,7 +81,14 @@ struct MCPServerSpec: Equatable {
                 throw Problem(description: "the url is not an http or https address")
             }
             spec.transport = .http(url: url, headers: try strings("headers"))
+            if let auth = object["auth"] {
+                guard auth as? String == "host", spec.name != nil else {
+                    throw Problem(description: "\"auth\" is \"host\", for a named server the host signs in to")
+                }
+                spec.hostSignIn = true
+            }
         } else {
+            if object["auth"] != nil { throw Problem(description: "\"auth\" is for a server with a url") }
             guard let words = object["command"] as? [String], !words.isEmpty else {
                 throw Problem(description: "it needs a \"command\" (a list of words) or a \"url\"")
             }

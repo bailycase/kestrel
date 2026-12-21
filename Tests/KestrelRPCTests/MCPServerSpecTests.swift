@@ -54,12 +54,22 @@ struct MCPServerSpecTests {
                 == .stdio(command: ["/a path/server", "--flag"], environment: [:], cwd: nil))
     }
 
+    @Test func aServerTheHostSignsInToSaysSo() throws {
+        let spec = try MCPServerSpec.parse(#"{"name":"acme","url":"https://example.org/mcp","auth":"host","headers":{"X-Team":"web"}}"#,
+                                           cwd: cwd, environment: [:])
+        #expect(spec.hostSignIn && spec.transport == .http(url: URL(string: "https://example.org/mcp")!, headers: ["X-Team": "web"]))
+        #expect(try !MCPServerSpec.parse(#"{"name":"acme","url":"https://example.org/mcp"}"#, cwd: cwd, environment: [:]).hostSignIn)
+    }
+
     @Test func aMalformedServerIsRefusedWithWhatIsWrong() {
         for (raw, problem) in [(#"{"name":"a b","command":["x"]}"#, "a name is letters, digits, - and _"),
                                (#"{"name":"a","url":"ftp://example.org"}"#, "the url is not an http or https address"),
                                (#"{"name":"a"}"#, "it needs a \"command\" (a list of words) or a \"url\""),
                                (#"{"name":"a","command":["x"],"tools":"read"}"#, "\"tools\" is a list of tool names"),
-                               (#"{"name":"a","command":["x"],"env":{"N":1}}"#, "\"env\" maps names to strings")] {
+                               (#"{"name":"a","command":["x"],"env":{"N":1}}"#, "\"env\" maps names to strings"),
+                               (#"{"name":"a","command":["x"],"auth":"host"}"#, "\"auth\" is for a server with a url"),
+                               (#"{"url":"https://example.org/mcp","auth":"host"}"#, "\"auth\" is \"host\", for a named server the host signs in to"),
+                               (#"{"name":"a","url":"https://example.org/mcp","auth":"oauth"}"#, "\"auth\" is \"host\", for a named server the host signs in to")] {
             #expect(throws: MCPServerSpec.Problem(description: problem)) { try MCPServerSpec.parse(raw, cwd: cwd, environment: [:]) }
         }
     }

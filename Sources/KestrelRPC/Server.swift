@@ -80,6 +80,10 @@ struct Server {
     var childTools: [String]? = nil
     /// What the launch itself asks before a tool call (a helper's refusal of long sleeps), ahead of the host's gate.
     var launchGate: ToolGate? = nil
+    #if os(macOS) || os(Linux)
+    /// Remote MCP servers the host signs in to (`"auth":"host"`): its answers to their credential requests.
+    var signIns: HostSignIns? = nil
+    #endif
 
     private let catalogRequests = DispatchGroup()
 
@@ -88,6 +92,9 @@ struct Server {
             bridge.failAll("the host disconnected")
             gate.failAll("the host disconnected")
             hooks.failAll()
+            #if os(macOS) || os(Linux)
+            signIns?.failAll()
+            #endif
             // One-shot clients may close stdin immediately after a catalog query.
             _ = catalogRequests.wait(timeout: .now() + 30)
         }
@@ -216,6 +223,7 @@ struct Server {
                 "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "toolResultGate": true,
                 "settleGate": true, "inputGate": true, "customMessages": true, "contextMessages": true, "complete": true, "hostCommands": true, "hiddenTools": true, "contextTrim": true, "compaction": true, "imageDescriber": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "checkpointRecovery": true, "restartRecovery": true, "holdAtBoundary": true, "seedHistory": true, "readOnly": true, "child": pause != nil,
+                "mcpHostSignIn": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -253,6 +261,11 @@ struct Server {
             return
         case "tool_result_response", "settle_gate_response", "input_gate_response":
             hooks.respond(id: id ?? "", raw)
+            return
+        case "mcp_credential_response":
+            #if os(macOS) || os(Linux)
+            signIns?.respond(id: id ?? "", raw)
+            #endif
             return
         case "set_context_trim":
             // Trim old tool output from the next run on; `limits` is "clip,trigger,target,keep,gap".
@@ -1454,7 +1467,10 @@ public enum KestrelServer {
         }
         var mcpClients: [MCPClient] = []
         var mcpRemotes: [MCPHTTPClient] = []
+        let out = Output()
         #if os(macOS) || os(Linux)
+        // Servers the host signs in to connect once it can answer (`HostSignIns`), after the server starts reading.
+        let signIns = HostSignIns(timeout: launch.hostToolTimeout) { record in out.object(record) }
         // Placeholders in a server's env and headers read the environment Kestrel started with.
         let environment = ProcessInfo.processInfo.environment
         for command in launch.mcpCommands {
@@ -1472,6 +1488,10 @@ public enum KestrelServer {
             }
             let prefix = spec.name.map { "mcp__\($0)__" }
             let timeout = spec.timeout ?? launch.mcpTimeout
+            if spec.hostSignIn, case .http(let url, let headers) = spec.transport {
+                _ = signIns.add(spec, label: label, url: url, headers: headers, timeout: timeout)
+                continue
+            }
             do {
                 let caller: any MCPToolCalling
                 let info: MCPServerInfo
@@ -1552,7 +1572,20 @@ public enum KestrelServer {
         let pause = launch.child ? ChildMode.Pause() : nil
         let launchGate = tools.contains(where: { $0.name == ChildMode.waitTool }) ? ChildMode.sleepGate : nil
         thread.setToolGate(launchGate)
-        let out = Output()
+        #if os(macOS) || os(Linux)
+        if !signIns.isEmpty {
+            // A run's passes wait for them as pi's prompts wait for its servers, and pick up a sign-in made since.
+            thread.setBeforeRun { [weak thread] in
+                guard let thread else { return }
+                await signIns.beforeRun(thread: thread)
+            }
+            signIns.start(thread: thread) { message in
+                out.object(["type": "extension_ui_request", "id": UUID().uuidString.lowercased(), "method": "notify",
+                            "message": message, "notifyType": "warning"])
+            }
+        }
+        defer { signIns.closeAll() }
+        #endif
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let hold = BoundaryHold { out.object(["type": "boundary_held", "sessionId": launch.sessionID]) }
         // Before each model request a paused helper waits for its parent, then a host's hold may keep the run at that boundary.
@@ -1563,7 +1596,7 @@ public enum KestrelServer {
         }
         let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let hooks = HostHooks(timeout: launch.hostToolTimeout) { record in out.object(record) }
-        Server(
+        var server = Server(
             thread: thread,
             transcript: Transcript(session: session, provider: launch.providerLabel ?? launch.providerID ?? "deepseek", model: launch.model),
             out: out,
@@ -1587,7 +1620,11 @@ public enum KestrelServer {
             pause: pause,
             childTools: launch.child ? ChildMode.available(launch.toolNames ?? tools.map(\.name), tools: tools) : nil,
             launchGate: launchGate
-        ).run()
+        )
+        #if os(macOS) || os(Linux)
+        server.signIns = signIns
+        #endif
+        server.run()
         exit(0)
     }
 }

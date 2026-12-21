@@ -1518,6 +1518,140 @@ def check_mcp_placeholders(binary, directory, timeout):
         require(secret not in errors, "a secret reached stderr")
 
 
+def check_host_signed_in_mcp_server(binary, directory, timeout):
+    """A remote MCP server the host signs in to (`"auth":"host"`): Kestrel serves before the host answers, asks it for the
+    server's Authorization, and asks again when the server refuses an expired one; when the host says only a sign-in helps,
+    the model reads that, and a sign-in made since is picked up by the next call. No token is on Kestrel's command line,
+    its stderr, or in what it asks."""
+    valid, seen, sent = {"at-1"}, queue.Queue(), []
+
+    class Stub(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, body, content_type="application/json", extra=()):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in extra:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self):
+            self.reply(200, b"", "text/plain")
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/mcp":
+                auth = self.headers.get("Authorization") or ""
+                sent.append(auth)
+                if auth[7:] not in valid:
+                    challenge = 'Bearer resource_metadata="http://127.0.0.1/.well-known/oauth-protected-resource/mcp"'
+                    return self.reply(401, b'{"error":"unauthorized"}', extra=[("WWW-Authenticate", challenge)])
+                if "id" not in body:
+                    return self.reply(202, b"")
+                method = body.get("method")
+                if method == "initialize":
+                    result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "acme", "version": "1"}}
+                elif method == "tools/list":
+                    result = {"tools": [{"name": "lookup", "inputSchema": {"type": "object", "properties": {}}}]}
+                else:
+                    result = {"content": [{"type": "text", "text": "ISSUE-1"}]}
+                return self.reply(200, json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode())
+            messages = body["messages"]
+            seen.put((messages, [t["function"]["name"] for t in body.get("tools", [])]))
+            if messages[-1]["role"] == "tool":
+                delta, finish = {"content": "done"}, "stop"
+            else:
+                delta = {"tool_calls": [{"index": 0, "id": "call-%d" % len(messages), "function": {"name": "mcp__acme__lookup", "arguments": "{}"}}]}
+                finish = "tool_calls"
+            self.reply(200, f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': finish}]})}\n\ndata: [DONE]\n\n".encode(), "text/event-stream")
+
+    questions, others, state = [], queue.Queue(), {"signed_in": True, "next": 1}
+    message = 'MCP server "acme" requires sign-in. Run /mcp to sign in.'
+
+    def answer(record):
+        reason, rejected = record.get("reason"), record.get("rejected")
+        questions.append((reason, rejected))
+        if reason == "start":
+            return {"authorization": "Bearer at-1", "credential": "c1"}
+        if not state["signed_in"]:
+            return {"error": "needs_sign_in", "message": message}
+        # The host refreshes the sign-in: a new token, which the server takes.
+        state["next"] += 1
+        token = "at-%d" % state["next"]
+        valid.add(token)
+        return {"authorization": "Bearer " + token, "credential": "c%d" % state["next"]}
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as stub, tempfile.TemporaryFile() as stderr:
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{stub.server_port}"
+        spec = json.dumps({"name": "acme", "url": base + "/mcp", "auth": "host"})
+        args = ["--session-id", "host-signed-in-mcp", "--api-key", "fixture", "--mcp", spec, "--base-url", base]
+        server = Server(binary, directory, timeout, args=args, stderr=stderr)
+
+        def host():
+            while True:
+                event = server.events.get()
+                if event is STOP:
+                    others.put(STOP)
+                    return
+                if event.get("type") == "mcp_credential_request":
+                    server.send_raw(json.dumps(dict(answer(event), type="mcp_credential_response", id=event["id"])))
+                else:
+                    others.put(event)
+
+        def settled():
+            deadline = time.monotonic() + timeout
+            while True:
+                event = others.get(timeout=max(deadline - time.monotonic(), 0))
+                require(event is not STOP, "harness-rpc exited")
+                if event.get("type") == "agent_settled":
+                    return
+
+        def run(prompt):
+            require(server.call({"type": "prompt", "message": prompt})["success"], "prompt refused")
+            _, offered = seen.get(timeout=timeout)
+            messages, _ = seen.get(timeout=timeout)
+            settled()
+            return offered, [m for m in messages if m["role"] == "tool"][-1]["content"]
+
+        try:
+            # Kestrel serves while its server waits for the host's answer.
+            require(server.get_state()["sessionId"] == "host-signed-in-mcp", "get_state failed")
+            threading.Thread(target=host, daemon=True).start()
+            offered, result = run("look it up")
+            require("mcp__acme__lookup" in offered, f"the first request did not wait for the server: {offered!r}")
+            require(result == "ISSUE-1", f"the tool answered {result!r}")
+
+            # The token expires mid-session: the server refuses it, the host renews it, and the call goes again.
+            valid.discard("at-1")
+            _, result = run("look it up again")
+            require(result == "ISSUE-1", f"after renewal the tool answered {result!r}")
+            require(("unauthorized", "c1") in questions, f"the refused credential was not named: {questions!r}")
+
+            # Only a new sign-in helps: the model reads what to do.
+            valid.clear()
+            state["signed_in"] = False
+            _, result = run("and again")
+            require(result == message, f"the model read {result!r}")
+
+            # A sign-in made since is picked up by the next call.
+            state["signed_in"] = True
+            _, result = run("once more")
+            require(result == "ISSUE-1", f"after the sign-in the tool answered {result!r}")
+            require(questions[-1][0] == "check", f"the next call did not ask about a sign-in: {questions!r}")
+        finally:
+            server.close()
+            stub.shutdown()
+        stderr.seek(0)
+        errors = stderr.read().decode("utf-8", "replace")
+        tokens = [t for t in sent if t]
+        require(tokens and not any(t[7:] in errors for t in tokens), "a token reached stderr")
+        require(not any("at-" in a for a in args), "a token is on the command line")
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", default=DEFAULT_BINARY, help=f"harness-rpc executable (default {DEFAULT_BINARY})")
@@ -1557,6 +1691,7 @@ def main(argv=None):
                  ("apply host instructions, slash commands and the tool gate", check_host_gate_instructions_and_commands),
                  ("call a named MCP server over HTTP and carry its pictures", check_remote_mcp_server),
                  ("expand MCP placeholders from the environment and offer only allowed tools", check_mcp_placeholders),
+                 ("sign in to a remote MCP server through the host, renewing an expired token", check_host_signed_in_mcp_server),
                  ("abort a silent model and send a new prompt", check_abort_stalled_provider),
                  ("do not replay or execute a partial model response", check_interrupted_stream),
                  ("do not dispatch tools from an unrecognized finish reason",

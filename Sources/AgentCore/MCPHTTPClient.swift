@@ -12,27 +12,47 @@ public protocol MCPToolCalling: Sendable {
 
 extension MCPClient: MCPToolCalling {}
 
+/// Who signs a remote server's requests in when Kestrel's host does (`"auth":"host"`), as MCP's OAuth runs in pi: the
+/// value is asked for before each request (a value about to expire is renewed first), a refusal (401, or 403 asking for
+/// more scope) is reported once and the request goes again with whatever that left, and a second refusal means only a
+/// new sign-in helps.
+public protocol MCPAuthorization: Sendable {
+    /// The `Authorization` value for the next request; nil sends none.
+    func authorization() async throws -> String?
+    /// The server refused the request that carried `sent` (nil: none); `challenge` is its `WWW-Authenticate`. Throws
+    /// `MCPError.signInRequired` when only a new sign-in helps.
+    func refused(_ sent: String?, challenge: String?) async throws
+    /// The server refused the request again after `refused`: the error that says to sign in.
+    func signInRequired(after sent: String?) -> MCPError
+}
+
 /// A client for an MCP server reached over HTTP (the Streamable HTTP transport): each request is a POST of one
 /// JSON-RPC message, answered by a JSON body or by a server-sent event stream that carries the response. The
 /// session id the server gives at `initialize` goes on every later request.
 ///
-/// Authorization is the caller's: whatever headers it gives are sent as they are. A 401 is reported as such, so a
-/// host that signs people in can say to sign in.
+/// Authorization is the caller's: whatever headers it gives are sent as they are, and `authorization`, when given, signs
+/// each request in (`MCPAuthorization`). Without it a 401 is reported as such, so a host that signs people in can say to
+/// sign in.
 public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
     public let url: URL
     private let headers: [String: String]
     private let session: URLSession
     private let timeout: TimeInterval
+    private let authorization: (any MCPAuthorization)?
     private let lock = NSLock()
     private var nextID = 1
     private var sessionID: String?
     private var negotiated = MCPClient.protocolVersion
+    /// What the last request was signed in with, for the session's closing request.
+    private var lastAuthorization: String?
 
-    public init(url: URL, headers: [String: String] = [:], timeout: TimeInterval = 30, session: URLSession = .shared) {
+    public init(url: URL, headers: [String: String] = [:], timeout: TimeInterval = 30, session: URLSession = .shared,
+                authorization: (any MCPAuthorization)? = nil) {
         self.url = url
         self.headers = headers
         self.timeout = timeout
         self.session = session
+        self.authorization = authorization
     }
 
     public func initialize(protocolVersion: String = MCPClient.protocolVersion) async throws -> MCPServerInfo {
@@ -88,10 +108,11 @@ public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
 
     /// Tells the server the session is over. Nothing waits on it.
     public func close() {
-        guard let id = lock.withLock({ sessionID }) else { return }
+        guard let (id, signedIn) = lock.withLock({ sessionID.map { ($0, lastAuthorization) } }) else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        if let signedIn { request.setValue(signedIn, forHTTPHeaderField: "Authorization") }
         request.setValue(id, forHTTPHeaderField: "Mcp-Session-Id")
         session.dataTask(with: request).resume()
     }
@@ -117,23 +138,41 @@ public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
     /// Posts one message and answers the response whose id is `expecting`, from a JSON body or an event stream. A
     /// notification (`expecting` nil) answers nil.
     private func post(_ message: JSONValue, expecting: String?) async throws -> JSONValue? {
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.httpMethod = "POST"
-        request.httpBody = try JSONEncoder().encode(message)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        let (known, version) = lock.withLock { (sessionID, negotiated) }
-        if let known { request.setValue(known, forHTTPHeaderField: "Mcp-Session-Id") }
-        request.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version")
-        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        let body = try JSONEncoder().encode(message)
+        var data = Data(), http: HTTPURLResponse?
+        for attempt in 0..<2 {
+            let signedIn = try await authorization?.authorization()
+            var request = URLRequest(url: url, timeoutInterval: timeout)
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+            let (known, version) = lock.withLock { (sessionID, negotiated) }
+            if let known { request.setValue(known, forHTTPHeaderField: "Mcp-Session-Id") }
+            request.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version")
+            for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+            if authorization != nil {
+                request.setValue(signedIn, forHTTPHeaderField: "Authorization")
+                lock.withLock { lastAuthorization = signedIn }
+            }
 
-        let data: Data, reply: URLResponse
-        do { (data, reply) = try await session.data(for: request) } catch let error as URLError where error.code == .timedOut {
-            throw MCPError.timeout("the server at \(url.host ?? url.absoluteString) did not answer within \(timeout)s")
-        } catch {
-            throw MCPError.connectionClosed("\(url.host ?? url.absoluteString): \(error.localizedDescription)")
+            let reply: URLResponse
+            do { (data, reply) = try await session.data(for: request) } catch let error as URLError where error.code == .timedOut {
+                throw MCPError.timeout("the server at \(url.host ?? url.absoluteString) did not answer within \(timeout)s")
+            } catch {
+                throw MCPError.connectionClosed("\(url.host ?? url.absoluteString): \(error.localizedDescription)")
+            }
+            guard let answer = reply as? HTTPURLResponse else { throw MCPError.malformedMessage("not an HTTP response") }
+            http = answer
+            guard let authorization, Self.asksForAuthorization(answer) else { break }
+            // Refused once: whoever signs it in has its say, and the request goes again with what that left.
+            if attempt == 0 {
+                try await authorization.refused(signedIn, challenge: answer.value(forHTTPHeaderField: "WWW-Authenticate"))
+                continue
+            }
+            throw authorization.signInRequired(after: signedIn)
         }
-        guard let http = reply as? HTTPURLResponse else { throw MCPError.malformedMessage("not an HTTP response") }
+        guard let http else { throw MCPError.malformedMessage("not an HTTP response") }
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 401 || http.statusCode == 403 {
                 throw MCPError.serverError(code: http.statusCode, message: "\(url.host ?? "the server") refused the request: sign in to it again")
@@ -169,6 +208,13 @@ public final class MCPHTTPClient: MCPToolCalling, @unchecked Sendable {
         if case .array(let values) = value { return values.first(where: matches) }
         guard matches(value) else { throw MCPError.malformedMessage("mismatched response id") }
         return value
+    }
+
+    /// A 401, or a 403 whose bearer challenge asks for more scope (step-up authorization).
+    static func asksForAuthorization(_ response: HTTPURLResponse) -> Bool {
+        if response.statusCode == 401 { return true }
+        guard response.statusCode == 403, let challenge = response.value(forHTTPHeaderField: "WWW-Authenticate") else { return false }
+        return challenge.range(of: #"(^|[\s,])error="?insufficient_scope"?"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 }
 

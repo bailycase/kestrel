@@ -207,6 +207,7 @@ public final class AgentThread: @unchecked Sendable {
     private var systemPrompt: String
     private var toolGate: ToolGate?
     private var beforeRequest: (@Sendable ([Message]) async -> Void)?
+    private var beforeRun: (@Sendable () async -> Void)?
     private let maxTurns: Int
     private let compaction: CompactionPolicy?
     private let outputStore: ToolOutputStore?
@@ -333,6 +334,11 @@ public final class AgentThread: @unchecked Sendable {
     /// Awaited before each model request of the runs that start after this (`AgentConfig.beforeRequest`); nil holds nothing.
     public func setBeforeRequest(_ hook: (@Sendable ([Message]) async -> Void)?) {
         lock.withLock { beforeRequest = hook }
+    }
+
+    /// Awaited as each pass of a run starts, before it reads its tools, so tools added meanwhile (`addTools`) are in it.
+    public func setBeforeRun(_ hook: (@Sendable () async -> Void)?) {
+        lock.withLock { beforeRun = hook }
     }
 
     /// Whether input waits for the run in flight: steering, a follow-up, or a host message that will get a reply.
@@ -574,6 +580,8 @@ public final class AgentThread: @unchecked Sendable {
                         if let message = entry.message { self.save(.userMessage(message), to: continuation) }
                     }
                     var outcome = SettleGate.Outcome.completed
+                    // What must be in place before this pass reads its tools (MCP servers still connecting).
+                    if let prepare = lock.withLock({ beforeRun }) { await prepare() }
 
                     let (base, config, tools, scoped) = lock.withLock {
                         appendOnlyProvider = (provider as? any RunScopedChatProvider)?
