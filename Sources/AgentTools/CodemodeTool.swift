@@ -49,6 +49,10 @@ public struct CodemodeTool: Tool, ScriptInputTool {
     }
 
     public func call(arguments: JSONValue) async throws -> ToolOutput {
+        try await call(arguments: arguments, context: .silent)
+    }
+
+    public func call(arguments: JSONValue, context: ToolContext) async throws -> ToolOutput {
         guard let script = arguments["script"]?.stringValue, !script.isEmpty, script.utf8.count <= 64 * 1024 else {
             throw ToolError.invalidArguments("script must be 1 to 65536 UTF-8 bytes")
         }
@@ -56,7 +60,7 @@ public struct CodemodeTool: Tool, ScriptInputTool {
         guard timeout.isFinite, timeout >= 100, timeout <= 300_000 else {
             throw ToolError.invalidArguments("timeout_ms must be between 100 and 300000")
         }
-        return try await run(script, timeout: Int64(timeout))
+        return try await run(script, timeout: Int64(timeout), gate: context.gate, parent: context.parentCallID)
     }
 
     private struct Start: Encodable { let script: String; let names: [String] }
@@ -69,7 +73,7 @@ public struct CodemodeTool: Tool, ScriptInputTool {
     }
     private struct Reply: Encodable { let id: Int; let error: Bool; let content: String }
 
-    private func run(_ script: String, timeout: Int64) async throws -> ToolOutput {
+    private func run(_ script: String, timeout: Int64, gate: ToolGate? = nil, parent: String? = nil) async throws -> ToolOutput {
         let clock = ContinuousClock()
         let deadline = clock.now + .milliseconds(timeout)
         // Restricted environments can hide the bundle metadata from Foundation.
@@ -100,7 +104,7 @@ public struct CodemodeTool: Tool, ScriptInputTool {
         return try await withThrowingTaskGroup(of: ToolOutput.self) { group in
             group.addTask {
                 try await withTaskCancellationHandler {
-                    try await exchange(script, reader: reader, writer: writer)
+                    try await exchange(script, reader: reader, writer: writer, gate: gate, parent: parent)
                 } onCancel: {
                     // Stop JavaScript and unblock pipe I/O even while a host tool is still unwinding.
                     if worker.isRunning { worker.terminate() }
@@ -127,7 +131,7 @@ public struct CodemodeTool: Tool, ScriptInputTool {
         }
     }
 
-    private func exchange(_ script: String, reader: FileHandle, writer: FileHandle) async throws -> ToolOutput {
+    private func exchange(_ script: String, reader: FileHandle, writer: FileHandle, gate: ToolGate?, parent: String?) async throws -> ToolOutput {
         let lines = AsyncThrowingStream<Data, Error> { stream in
             DispatchQueue.global(qos: .utility).async {
                 defer { try? reader.close() }
@@ -188,19 +192,19 @@ public struct CodemodeTool: Tool, ScriptInputTool {
             callCount += frame.calls.count
             let replies: [Reply]
             if frame.calls.count == 1 {
-                replies = [await invoke(frame.calls[0])]
+                replies = [await invoke(frame.calls[0], gate: gate, parent: parent)]
             } else if frame.calls.contains(where: { tools[$0.name]?.isMutating == true }) {
                 // Serialize mixed batches so a mutation cannot race a sibling read or edit.
                 var ordered: [Reply] = []
                 for call in frame.calls {
                     try Task.checkCancellation()
-                    ordered.append(await invoke(call))
+                    ordered.append(await invoke(call, gate: gate, parent: parent))
                 }
                 replies = ordered
             } else {
                 let parallelLanes = frame.calls.count
                 replies = await withTaskGroup(of: Reply.self) { group in
-                    for call in frame.calls { group.addTask { await invoke(call, parallelLanes: parallelLanes) } }
+                    for call in frame.calls { group.addTask { await invoke(call, parallelLanes: parallelLanes, gate: gate, parent: parent) } }
                     var completed: [Reply] = []
                     for await reply in group { completed.append(reply) }
                     return completed.sorted { $0.id < $1.id }
@@ -230,7 +234,9 @@ public struct CodemodeTool: Tool, ScriptInputTool {
         }
     }
 
-    private func invoke(_ call: Frame.Call, parallelLanes: Int = 1) async -> Reply {
+    /// A script's call to a tool: the host's gate is asked about it as about any call (`<parent>.<n>`), so a permission
+    /// rule or hook covers what a script does too.
+    private func invoke(_ call: Frame.Call, parallelLanes: Int = 1, gate: ToolGate?, parent: String?) async -> Reply {
         do {
             try Task.checkCancellation()
             guard let tool = tools[call.name] else { throw ToolError.failed("tool is not available in codemode") }
@@ -241,7 +247,15 @@ public struct CodemodeTool: Tool, ScriptInputTool {
             if shouldStop() { throw CancellationError() }
             var context = ToolContext.silent
             context.parallelLanes = parallelLanes
-            let result = try await tool.call(arguments: .object(fields), context: context)
+            let result: ToolOutput
+            if let gate {
+                let nested = ToolCall(id: "\(parent ?? "codemode").\(call.id)", name: call.name, arguments: call.arguments)
+                result = await gate.run(nested, arguments: .object(fields)) { arguments in
+                    try await tool.call(arguments: arguments, context: context)
+                }.0
+            } else {
+                result = try await tool.call(arguments: .object(fields), context: context)
+            }
             let prefix = result.content.utf8.prefix(64 * 1024)
             let content = String(decoding: prefix, as: UTF8.self)
                 + (prefix.count < result.content.utf8.count ? "\n[tool output truncated]" : "")

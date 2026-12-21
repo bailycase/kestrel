@@ -52,6 +52,10 @@ public struct ToolContext: Sendable {
     package private(set) var outputSink: (@Sendable (String) -> Void)?
     // Number of independent lanes that may be running alongside this call, including its own.
     package var parallelLanes = 1
+    /// The host's say over calls this one makes on the model's behalf (a Codemode script's own tool calls), and the
+    /// id of the call they run inside: a nested call is asked about as `<parent>.<n>`, like any other.
+    public var gate: ToolGate?
+    public var parentCallID: String?
 
     public init(emitOutput: @escaping @Sendable (String) -> Void) {
         self.outputSink = emitOutput
@@ -74,9 +78,27 @@ public struct ToolGate: Sendable {
     }
 
     public var decide: @Sendable (ToolCall, JSONValue) async -> Decision
+    /// Asked after a call ran, with what it returned: nil keeps the output, another replaces what the model reads.
+    /// This is how a host adds its own feedback to a result (a hook after a tool).
+    public var review: (@Sendable (ToolCall, JSONValue, ToolOutput) async -> ToolOutput?)?
 
-    public init(decide: @escaping @Sendable (ToolCall, JSONValue) async -> Decision) {
+    public init(decide: @escaping @Sendable (ToolCall, JSONValue) async -> Decision,
+                review: (@Sendable (ToolCall, JSONValue, ToolOutput) async -> ToolOutput?)? = nil) {
         self.decide = decide
+        self.review = review
+    }
+
+    /// Runs `body` as the gate says: asked first, then reviewed. A denied call never runs.
+    public func run(_ call: ToolCall, arguments: JSONValue, _ body: (JSONValue) async throws -> ToolOutput) async -> (ToolOutput, ran: Bool) {
+        var arguments = arguments
+        switch await decide(call, arguments) {
+        case .allow(let replaced): if let replaced { arguments = replaced }
+        case .deny(let reason): return (.error(reason), false)
+        }
+        var output: ToolOutput
+        do { output = try await body(arguments) } catch { output = .error("Error: \(error)") }
+        if let review, let replaced = await review(call, arguments, output) { output = replaced }
+        return (output, true)
     }
 }
 

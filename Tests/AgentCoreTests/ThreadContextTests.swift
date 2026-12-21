@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import AgentCore
 
-/// Context a host adds without a turn (`AgentThread.addContext`), as another agent's report: when it joins the
+/// Context a host adds without a turn (`AgentThread.post` with `deliverAs: .context`), as another agent's report: when it joins the
 /// conversation, and that it never starts or prolongs a run.
 struct ThreadContextTests {
     /// Answers each request with the next scripted turn once the test lets it through.
@@ -61,7 +61,13 @@ struct ThreadContextTests {
     }
 
     private func added(_ events: [ThreadEvent]) -> [String] {
-        events.compactMap { if case .contextAdded(let context) = $0 { context.text } else { nil } }
+        events.compactMap { if case .hostMessage(let message) = $0 { message.content } else { nil } }
+    }
+
+    /// Posts context as `context_message` does: true when it joined at once, false when it waits.
+    private func addContext(_ thread: AgentThread, _ text: String, _ type: String) -> Bool {
+        if case .appended = thread.post(HostMessage(customType: type, content: text, display: false), deliverAs: .context) { return true }
+        return false
     }
 
     @Test func onAnIdleThreadItJoinsNowIsSavedAndTheNextPromptCarriesIt() async throws {
@@ -70,7 +76,7 @@ struct ThreadContextTests {
         let provider = GatedScript([AssistantTurn(text: "ok")])
         let thread = AgentThread(sessionID: "s", session: try SessionStore(url: url, id: "s", workingDirectory: url.deletingLastPathComponent()),
                                  model: "m", provider: provider, tools: [])
-        #expect(thread.addContext(ThreadContext(text: "report: tests green", customType: "shepherd-peer-report")))
+        #expect(addContext(thread, "report: tests green", "shepherd-peer-report"))
         #expect(!thread.isRunning, "context starts no turn")
         #expect(provider.requests.isEmpty)
         #expect(try SessionStore.read(at: url).context == [.user("report: tests green")])
@@ -87,14 +93,14 @@ struct ThreadContextTests {
         let log = EventLog()
         let run = Task { for await event in thread.send("work") { log.append(event) } }
         #expect(await waitUntil { provider.requests.count == 1 })
-        #expect(!thread.addContext(ThreadContext(text: "first report", customType: "r")), "a run is in flight: it waits")
+        #expect(!addContext(thread, "first report", "r"), "a run is in flight: it waits")
         provider.release(1)
         #expect(await waitUntil { provider.requests.count == 2 })
         // After the tool's result, before the next request.
         let second = provider.requests[1].messages
         #expect(second.last == .user("first report"))
         if case .tool? = second.dropLast().last {} else { Issue.record("the report joins right after the tool's result: \(second)") }
-        #expect(!thread.addContext(ThreadContext(text: "second report", customType: "r")))
+        #expect(!addContext(thread, "second report", "r"))
         provider.release(2)
         await run.value
         // The final answer took no tools, so the second joins as the run ends and asks for nothing.
@@ -110,7 +116,7 @@ struct ThreadContextTests {
         let log = EventLog()
         let run = Task { for await event in thread.send("work") { log.append(event) } }
         #expect(await waitUntil { provider.requests.count == 1 })
-        #expect(!thread.addContext(ThreadContext(text: "report", customType: "r")))
+        #expect(!addContext(thread, "report", "r"))
         thread.abort()
         provider.release(1)
         await run.value

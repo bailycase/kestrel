@@ -403,6 +403,12 @@ public enum DefaultTools {
         #endif
     }
 
+    /// Tools that read and search the workspace and change nothing (`--read-only`): `read`, `search` and `read_output`.
+    public static func reading(workspace: Workspace, outputStore: ToolOutputStore,
+                               shouldStop: @escaping @Sendable () -> Bool = { false }) -> [any Tool] {
+        [ReadTool(workspace: workspace), SearchTool(workspace: workspace, shouldStop: shouldStop), ReadOutputTool(store: outputStore)]
+    }
+
     /// The tool set for a workspace. The shell tool is absent on platforms
     /// without `Process`, which keeps the core usable on iOS and iPadOS.
     public static func all(

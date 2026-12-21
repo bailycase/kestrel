@@ -155,12 +155,12 @@ final class Transcript: @unchecked Sendable {
         return message
     }
 
-    /// Context a host added (`context_message`), as pi saves a custom message: hidden from the thread unless `display`.
-    static func context(_ context: ThreadContext, at time: Double) -> [String: Any] {
-        var message: [String: Any] = ["role": "custom", "customType": context.customType, "content": context.text,
-                                      "display": context.display, "timestamp": time]
-        if let details = context.details { message["details"] = jsonObject(details) }
-        return message
+    /// A host message (`HostMessage`), in the shape of pi's custom message.
+    static func custom(_ message: HostMessage, at time: Double) -> [String: Any] {
+        var record: [String: Any] = ["role": "custom", "customType": message.customType, "content": message.content,
+                                     "display": message.display, "timestamp": time]
+        if let details = message.details { record["details"] = jsonObject(details) }
+        return record
     }
 
     /// Where a compaction replaced the model's older context with `summary`. The messages before it stay in the transcript.

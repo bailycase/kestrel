@@ -48,6 +48,12 @@ struct Server {
     let out: Output
     let bridge: HostToolBridge
     let gate: HostGate
+    let hooks: HostHooks
+    /// Image describers for `<provider>:<model>` entries (`set_image_describer`).
+    let describers: @Sendable ([(provider: String, model: String)]) -> ImageDescriber?
+    /// Prompts in the order they came, while the host is asked about each (`set_input_gate`).
+    let inputLane = SerialLane()
+    let hostCommands = HostCommands()
     /// The system prompt without what the host adds (`set_instructions`).
     let basePrompt: String
     let providerID: String
@@ -69,6 +75,7 @@ struct Server {
         defer {
             bridge.failAll("the host disconnected")
             gate.failAll("the host disconnected")
+            hooks.failAll()
             // One-shot clients may close stdin immediately after a catalog query.
             _ = catalogRequests.wait(timeout: .now() + 30)
         }
@@ -170,7 +177,8 @@ struct Server {
                 "sessionFormat": "harness-session", "providerChange": "relaunch",
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
-                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "contextMessages": true, "toolGate": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "toolResultGate": true,
+                "settleGate": true, "inputGate": true, "customMessages": true, "contextMessages": true, "complete": true, "hostCommands": true, "hiddenTools": true, "contextTrim": true, "compaction": true, "imageDescriber": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -190,9 +198,96 @@ struct Server {
             return
         case "set_tool_gate":
             // On for the named tools, or for every tool when none are named; off asks nothing.
+            // `results`: the host also hears what each of those calls returned, and may change what the model reads.
             let on = (raw["enabled"] as? NSNumber)?.boolValue ?? true
-            thread.setToolGate(on ? gate.gate(tools: raw["tools"] as? [String]) : nil)
+            let names = raw["tools"] as? [String]
+            let review = HostHooks.flag(raw["results"]) == true ? hooks.review(names: names.map(Set.init)) : nil
+            thread.setToolGate(on ? gate.gate(tools: names, review: review) : nil)
             respond(id: id, command: "set_tool_gate")
+            return
+        case "set_settle_gate":
+            // Each run asks the host before it settles, and may carry on with what it says.
+            thread.setSettleGate(HostHooks.flag(raw["enabled"]) == false ? nil : hooks.settleGate())
+            respond(id: id, command: "set_settle_gate")
+            return
+        case "set_input_gate":
+            hooks.asksAboutInput = HostHooks.flag(raw["enabled"]) ?? true
+            respond(id: id, command: "set_input_gate")
+            return
+        case "tool_result_response", "settle_gate_response", "input_gate_response":
+            hooks.respond(id: id ?? "", raw)
+            return
+        case "set_context_trim":
+            // Trim old tool output from the next run on; `limits` is "clip,trigger,target,keep,gap".
+            if HostHooks.flag(raw["enabled"]) == false { thread.setContextTrim(nil) }
+            else {
+                let limits = (raw["limits"] as? String).map(ContextTrim.Limits.init) ?? ContextTrim.Limits()
+                thread.setContextTrim(ContextTrim(limits: limits, file: ContextTrim.file(beside: sessionFile)))
+            }
+            respond(id: id, command: "set_context_trim")
+            return
+        case "set_compaction":
+            // Compact once the context holds `percent` of the window (`window` when the host knows it), from the next run.
+            let window = (raw["contextWindow"] as? Int).flatMap { $0 > 0 ? $0 : nil } ?? contextWindow
+            let percent = (raw["percent"] as? Int).flatMap { (10...95).contains($0) ? $0 : nil } ?? 75
+            thread.setContext(window: window, compaction: CompactionPolicy(thresholdTokens: window * percent / 100, keepRecentMessages: 4))
+            respond(id: id, command: "set_compaction")
+            return
+        case "set_image_describer":
+            // `candidates`: `{provider, model}` each, tried in order; none sends pictures as they are.
+            let wanted = (raw["candidates"] as? [[String: Any]] ?? []).compactMap { entry -> (provider: String, model: String)? in
+                guard let provider = entry["provider"] as? String, let model = entry["model"] as? String, !provider.isEmpty, !model.isEmpty else { return nil }
+                return (provider, model)
+            }
+            thread.setImageDescriber(describers(wanted))
+            respond(id: id, command: "set_image_describer")
+            return
+        case "set_hidden_tools":
+            thread.setHiddenTools(Set(raw["names"] as? [String] ?? []))
+            respond(id: id, command: "set_hidden_tools")
+            return
+        case "register_commands":
+            hostCommands.set(raw["commands"] as? [[String: Any]] ?? [])
+            respond(id: id, command: "register_commands")
+            return
+        case "custom_message":
+            guard let message = HostHooks.message(raw) else {
+                respond(id: id, command: "custom_message", success: false, error: "customType and content are required")
+                return
+            }
+            // `deliverAs` while a run is in flight: `steer` (the default), `context` (never asks for a turn) or `followUp`.
+            guard let delivery = HostMessageDelivery(rawValue: raw["deliverAs"] as? String ?? HostMessageDelivery.steer.rawValue) else {
+                respond(id: id, command: "custom_message", success: false, error: "deliverAs takes steer, context or followUp")
+                return
+            }
+            let disposition = post(message, triggerTurn: HostHooks.flag(raw["triggerTurn"]) ?? false, deliverAs: delivery)
+            respond(id: id, command: "custom_message", data: ["disposition": disposition])
+            return
+        case "complete":
+            // One reply from the thread's model, outside the conversation: for a title or a short summary.
+            guard let prompt = raw["prompt"] as? String, !prompt.isEmpty else {
+                respond(id: id, command: "complete", success: false, error: "prompt is required")
+                return
+            }
+            let system = raw["systemPrompt"] as? String ?? ""
+            let model = raw["model"] as? String
+            // `tools` the model may answer through: `{name, description, parameters}`; the calls come back, none run.
+            let tools = (raw["tools"] as? [[String: Any]] ?? []).compactMap { tool -> ToolDefinition? in
+                guard let name = tool["name"] as? String, !name.isEmpty else { return nil }
+                return ToolDefinition(name: name, description: tool["description"] as? String ?? "",
+                                      parameters: tool["parameters"].flatMap(HostHooks.jsonValue) ?? .object(["type": .string("object")]))
+            }
+            Task {
+                do {
+                    let turn = try await thread.complete(prompt: prompt, systemPrompt: system, model: model, tools: tools)
+                    let calls: [[String: Any]] = turn.toolCalls.map { call in
+                        ["name": call.name, "arguments": (try? call.parsedArguments()).map(jsonObject) ?? [String: Any]()]
+                    }
+                    respond(id: id, command: "complete", data: ["text": turn.text.trimmingCharacters(in: .whitespacesAndNewlines), "toolCalls": calls])
+                } catch {
+                    respond(id: id, command: "complete", success: false, error: "\(error)")
+                }
+            }
             return
         case "tool_gate_response":
             let arguments = raw["arguments"].flatMap { value -> JSONValue? in
@@ -202,21 +297,16 @@ struct Server {
             gate.respond(id: id ?? "", action: raw["action"] as? String ?? "deny", reason: raw["reason"] as? String, arguments: arguments)
             return
         case "context_message":
-            // Context the model reads from then on, without a turn: pi's `sendMessage` without `triggerTurn`. It is
-            // shown to the host as a custom message (hidden unless `display`) when it joins the conversation.
+            // `custom_message` with `deliverAs: "context"`, hidden unless `display` (as 0.1.13 named it): context the model
+            // reads from then on without a turn, as pi's `sendMessage` without `triggerTurn`.
             guard let text = raw["content"] as? String, !text.isEmpty else {
                 respond(id: id, command: "context_message", success: false, error: "content must be non-empty text")
                 return
             }
-            let details = raw["details"].flatMap { value -> JSONValue? in
-                guard JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
-                return try? JSONDecoder().decode(JSONValue.self, from: data)
-            }
-            let context = ThreadContext(text: text, customType: raw["customType"] as? String ?? "context", details: details,
-                                        display: (raw["display"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false)
-            let now = thread.addContext(context)
-            if now { showContext(context) }
-            respond(id: id, command: "context_message", data: ["delivery": now ? "added" : "queued"])
+            let message = HostMessage(customType: raw["customType"] as? String ?? "context", content: text,
+                                      display: HostHooks.flag(raw["display"]) ?? false, details: raw["details"].flatMap(HostHooks.jsonValue))
+            let disposition = post(message, deliverAs: .context)
+            respond(id: id, command: "context_message", data: ["delivery": disposition == "queued" ? "queued" : "added"])
             return
         case "set_instructions":
             // What the host adds to the system prompt, for the runs that start after this.
@@ -242,6 +332,57 @@ struct Server {
             }
         }
 
+        if case .prompt = command, hooks.asksAboutInput {
+            // The host hears each prompt before Kestrel takes it, in the order they came.
+            inputLane.run { await gatedPrompt(command, id: id) }
+            return
+        }
+        execute(command, id: id)
+    }
+
+    /// A prompt once the host has had its say (`input_gate_request`): `{action: "handled"}` takes it no further,
+    /// `{text?}` replaces what it says, and `messages` are shown and, when the model reads them, go before it.
+    private func gatedPrompt(_ command: RPCCommand, id: String?) async {
+        guard case .prompt(let typed, let behavior, let images) = command else { return }
+        let answer = await hooks.ask("input_gate", ["text": typed, "streamingBehavior": behavior?.rawValue ?? NSNull(),
+                                                    "images": images?.count ?? 0, "isStreaming": thread.isRunning])
+        let messages = HostHooks.messages(answer?["messages"])
+        if answer?["action"] as? String == "handled" {
+            for message in messages { show(message) }
+            respond(id: id, command: "prompt", data: ["disposition": "handled"])
+            return
+        }
+        for message in messages { _ = post(message) }
+        execute(.prompt(message: answer?["text"] as? String ?? typed, streamingBehavior: behavior, images: images), id: id)
+    }
+
+    /// A host message: shown, added to the conversation, or the start of a run (`AgentThread.post`). Returns which.
+    @discardableResult
+    private func post(_ message: HostMessage, triggerTurn: Bool = false, deliverAs: HostMessageDelivery = .steer) -> String {
+        switch thread.post(message, triggerTurn: triggerTurn, deliverAs: deliverAs) {
+        case .shown:
+            show(message)
+            return "shown"
+        case .appended:
+            show(message)
+            return "appended"
+        case .queued:
+            return "queued"
+        case .started(let stream):
+            run(stream)
+            return "started"
+        }
+    }
+
+    /// Writes a host message to the transcript and tells the host, as pi's custom messages are.
+    private func show(_ message: HostMessage) {
+        let record = Transcript.custom(message, at: transcript.stamp())
+        transcript.append(record)
+        out.object(["type": "message_start", "message": record])
+        out.object(["type": "message_end", "message": record])
+    }
+
+    private func execute(_ command: RPCCommand, id: String?) {
         switch command {
         case .prompt(let typed, let behavior, let images):
             let message = commands.expand(typed)
@@ -280,6 +421,7 @@ struct Server {
             // run can settle instead of sitting until the timeout.
             bridge.failAll("the run was aborted", notify: "aborted")
             gate.failAll("the run was aborted")
+            hooks.failAll()
             respond(id: id, command: "abort")
         case .getState:
             respond(id: id, command: "get_state", data: stateData())
@@ -326,7 +468,7 @@ struct Server {
                     ])
                     transcript.append(Transcript.compactionSummary(outcome.summary, tokensBefore: outcome.tokensBefore, at: transcript.stamp()))
                     out.event(.compactionEnd(reason: "manual", result: result, aborted: false, willRetry: false, errorMessage: nil))
-                    for context in outcome.context { showContext(context) }
+                    for message in outcome.context { show(message) }
                     respond(
                         id: id, command: "compact",
                         data: [
@@ -381,7 +523,7 @@ struct Server {
             thread.setAutoCompaction(enabled)
             respond(id: id, command: "set_auto_compaction")
         case .getCommands:
-            respond(id: id, command: "get_commands", data: ["commands": commands.listing])
+            respond(id: id, command: "get_commands", data: ["commands": commands.listing + hostCommands.listing])
         case .registerTools(let tools):
             guard allowHostTools else {
                 respond(id: id, command: "register_tools", success: false, error: "Tools disabled for this launch")
@@ -440,6 +582,11 @@ struct Server {
         // acknowledged, then dropped by the thread's own guard.
         let stream = thread.send(text, images: images)
         transcript.promiseUser()
+        run(stream)
+    }
+
+    /// Writes a run's events as they come.
+    private func run(_ stream: AsyncStream<ThreadEvent>) {
         out.object(["type": "agent_start"])
         out.object(["type": "turn_start"])
 
@@ -525,9 +672,9 @@ struct Server {
                     transcript.append(user)
                     out.object(["type": "message_start", "message": user])
                     out.object(["type": "message_end", "message": user])
-                case .contextAdded(let context):
+                case .hostMessage(let message):
                     closeTurn()
-                    showContext(context)
+                    show(message)
                 case .textDelta(let delta):
                     openMessage()
                     if open!.textIndex == nil {
@@ -631,14 +778,6 @@ struct Server {
                 }
             }
         }
-    }
-
-    /// Context that joined the conversation (`context_message`), saved and shown as the custom message it is.
-    private func showContext(_ context: ThreadContext) {
-        let message = Transcript.context(context, at: transcript.stamp())
-        transcript.append(message)
-        out.object(["type": "message_start", "message": message])
-        out.object(["type": "message_end", "message": message])
     }
 
     // MARK: - Payloads
@@ -798,6 +937,16 @@ struct Launch {
     var thinking: String?
     var maxTurns: Int?
     var compactAfter: Int?
+    /// `--compact-at <percent>`: compact once the context holds this share of the window.
+    var compactAtPercent: Int?
+    /// `--context-window <tokens>`: the model's window, when the host knows it better than Kestrel's catalog.
+    var contextWindow: Int?
+    /// `--trim-context [clip,trigger,target,keep,gap]`: keep old tool output out of what the model is sent.
+    var trimContext: ContextTrim.Limits?
+    /// `--describe-images <provider>:<model>` (repeatable): who describes pictures for a model that can't view them.
+    var describers: [(provider: String, model: String)] = []
+    /// `--read-only`: tools that read and search and change nothing; no MCP servers, no host tools.
+    var readOnly = false
     var hostToolTimeout: Double = 120
     var systemPrompt: String?
     /// A host's own instructions, after the built-in or replaced prompt.
@@ -875,6 +1024,20 @@ struct Launch {
                 if let raw = next("--host-tool-timeout"), let value = Double(raw) { launch.hostToolTimeout = value }
             case "--compact-after":
                 if let raw = next("--compact-after"), let value = Int(raw) { launch.compactAfter = value }
+            case "--compact-at":
+                if let raw = next("--compact-at"), let value = Int(raw), (10...95).contains(value) { launch.compactAtPercent = value }
+            case "--context-window":
+                if let raw = next("--context-window"), let value = Int(raw), value > 0 { launch.contextWindow = value }
+            case "--trim-context":
+                launch.trimContext = ContextTrim.Limits()
+            case "--read-only": launch.readOnly = true
+            case "--describe-images":
+                if let raw = next("--describe-images"), let colon = raw.firstIndex(of: ":"), colon > raw.startIndex,
+                   raw.index(after: colon) < raw.endIndex {
+                    launch.describers.append((String(raw[..<colon]), String(raw[raw.index(after: colon)...])))
+                }
+            case "--trim-limits":
+                if let raw = next("--trim-limits") { launch.trimContext = ContextTrim.Limits(raw) }
             case "--system-prompt-file":
                 guard let file = next("--system-prompt-file"), let text = try? String(contentsOfFile: file, encoding: .utf8), !text.isEmpty else { optionError("cannot read system prompt file") }
                 launch.systemPrompt = text
@@ -904,6 +1067,8 @@ struct Launch {
         if noSession { launch.sessionDirectory = nil }
         if noSkills || launch.noTools { launch.skillsDirectories = [] }
         if launch.noBuiltins { launch.subagents = false; launch.mcpCommands = [] }
+        // Reading only: nothing that could act on anything, an MCP server's tools included.
+        if launch.readOnly { launch.subagents = false; launch.mcpCommands = [] }
         if let speed = launch.speed, !ServiceTierSetting.tiers.contains(speed) {
             optionError("--speed takes standard or fast")
         }
@@ -1073,6 +1238,22 @@ public enum KestrelServer {
         }
     }
 
+    /// A provider for describing pictures (`--describe-images`), set up as a launch for `id` would be: the ChatGPT
+    /// account, Anthropic's helper or key, or a keyed endpoint. Nil when it isn't set up here.
+    static func describerProvider(_ id: String, apiKeys: [String: String]) -> (any ChatProvider)? {
+        #if os(macOS)
+        if id == "openai" { return OpenAIResponsesProvider(account: ChatGPTAccount(), speed: ServiceTierSetting(fast: false)) }
+        #endif
+        let environment = ProcessInfo.processInfo.environment
+        guard let route = try? ProviderRoute(name: id, base: nil, key: nil, environment: environment) else { return nil }
+        let key = route.trustedKey(from: apiKeys) ?? route.key
+        #if os(macOS)
+        if route.id == "anthropic", key.isEmpty { return AnthropicProvider() }
+        #endif
+        guard !key.isEmpty || route.id == "gemini" else { return nil }
+        return OpenAIProvider(baseURL: route.endpoint, apiKey: key, providerID: route.id)
+    }
+
     /// `apiKeys` maps a provider ID to a key the host read itself, for example from the Keychain. They stay in this
     /// process: never in the environment or arguments. A key is used only for `anthropic`, `openai-api`, `kimi` or
     /// `deepseek` at their own fixed endpoints, and a launch's own `--api-key` or `--base-url` keeps priority.
@@ -1122,7 +1303,9 @@ public enum KestrelServer {
         let stop = StopFlag()
         let skills = SkillCatalog.discover(in: launch.skillsDirectories)
         let toolOutputs = ToolOutputStore.standard
-        var tools: [any Tool] = launch.noBuiltins ? [] : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+        var tools: [any Tool] = launch.noBuiltins ? [] : launch.readOnly
+            ? DefaultTools.reading(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
+            : DefaultTools.coding(workspace: workspace, outputStore: toolOutputs, shouldStop: { stop.isStopped })
         if !skills.isEmpty {
             tools.append(SkillTool(skills: skills))
         }
@@ -1194,8 +1377,8 @@ public enum KestrelServer {
             for client in mcpClients { client.close() }
             for client in mcpRemotes { client.close() }
         }
-        let contextWindow = ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000
-        let compactAfter = launch.compactAfter ?? (contextWindow * 3 / 4)
+        let contextWindow = launch.contextWindow ?? ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000
+        let compactAfter = launch.compactAfter ?? launch.compactAtPercent.map { contextWindow * $0 / 100 } ?? (contextWindow * 3 / 4)
         let basePrompt = [launch.systemPrompt ?? (launch.noBuiltins ? "" : DefaultTools.codingSystemPrompt), launch.appendedPrompt ?? "", SkillCatalog.promptSection(skills)]
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
@@ -1213,24 +1396,40 @@ public enum KestrelServer {
             stopFlag: stop
         )
 
+        thread.setContext(window: contextWindow, compaction: nil)
+        let describers: @Sendable ([(provider: String, model: String)]) -> ImageDescriber? = { [launch, provider] wanted in
+            let candidates = wanted.compactMap { entry -> ImageDescriber.Candidate? in
+                let serving = entry.provider == (launch.providerID ?? "deepseek") || entry.provider == launch.providerLabel
+                    ? provider : describerProvider(entry.provider, apiKeys: apiKeys)
+                return serving.map { ImageDescriber.Candidate(provider: $0, model: entry.model, label: "\(entry.provider)/\(entry.model)") }
+            }
+            return candidates.isEmpty ? nil : ImageDescriber(candidates: candidates, file: ImageDescriber.file(beside: session?.url))
+        }
+        thread.setImageDescriber(describers(launch.describers))
+        if let limits = launch.trimContext {
+            thread.setContextTrim(ContextTrim(limits: limits, file: ContextTrim.file(beside: session?.url)))
+        }
         let out = Output()
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
+        let hooks = HostHooks(timeout: launch.hostToolTimeout) { record in out.object(record) }
         Server(
             thread: thread,
             transcript: Transcript(session: session, provider: launch.providerLabel ?? launch.providerID ?? "deepseek", model: launch.model),
             out: out,
             bridge: bridge,
             gate: gate,
+            hooks: hooks,
+            describers: describers,
             basePrompt: basePrompt,
             providerID: launch.providerID ?? "deepseek",
             providerLabel: launch.providerLabel ?? launch.providerID ?? "deepseek",
             useAnthropicHelper: launch.useAnthropicHelper,
-            allowHostTools: !launch.noTools,
+            allowHostTools: !launch.noTools && !launch.readOnly,
             commands: Commands(skills: skills, templates: Commands.templates(in: launch.promptDirectories)),
             sessionID: launch.sessionID,
             sessionFile: sessionFile,
-            contextWindow: ModelCatalog.model(id: launch.model)?.contextWindow ?? 1_000_000,
+            contextWindow: contextWindow,
             maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000,
             speed: speed
         ).run()
