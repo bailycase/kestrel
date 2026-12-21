@@ -78,6 +78,9 @@ public struct ToolGate: Sendable {
         case deny(String)
     }
 
+    /// A multiplexed gate can process a run of reads in a mixed script like a read-only batch.
+    /// Custom and composed gates keep their existing ordering unless explicitly opted in.
+    package var supportsReadPhases = false
     public var decide: @Sendable (ToolCall, JSONValue) async -> Decision
     /// Asked after a call ran, with what it returned: nil keeps the output, another replaces what the model reads.
     /// This is how a host adds its own feedback to a result (a hook after a tool).

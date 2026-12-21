@@ -32,6 +32,31 @@ struct ToolAliasTests {
         return (message, asked.value, provider.requests)
     }
 
+    @Test func scriptAndCheckInOneTurnReachTheGateInOrder() async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace.root) }
+        let calls = [ToolCall(id: "a", name: "codemode", arguments: #"{"script":"return 1"}"#),
+                     ToolCall(id: "b", name: "shell", arguments: #"{"command":"printf verified"}"#)]
+        let provider = ScriptedProvider([.turn(AssistantTurn(toolCalls: calls, finishReason: .toolCalls)),
+                                         .turn(AssistantTurn(text: "done"))])
+        var config = AgentConfig(model: "m")
+        let approved = Locked(false)
+        config.toolGate = ToolGate(decide: { call, _ in
+            if call.id == "a" {
+                approved.set(true)
+                return .deny("script blocked")
+            }
+            return approved.value ? .allow() : .deny("check ran early")
+        })
+        let (_, result) = await collect(AgentLoop.run(messages: [.user("go")], provider: provider,
+                                                     tools: coding(workspace), config: config))
+        let messages = try #require(result).newMessages.compactMap { if case .tool(let m) = $0 { m } else { nil as ToolMessage? } }
+        #expect(messages.map(\.callID) == ["a", "b"])
+        #expect(messages.first?.content == "script blocked")
+        #expect(messages.last?.content.contains("verified") == true)
+        #expect(provider.requests.count == 2)
+    }
+
     @Test func pisBashRunsAsShellAndIsNeverOffered() async throws {
         let workspace = try makeWorkspace()
         defer { try? FileManager.default.removeItem(at: workspace.root) }

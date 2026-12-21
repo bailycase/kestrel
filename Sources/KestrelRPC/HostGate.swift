@@ -23,7 +23,10 @@ final class HostGate: @unchecked Sendable {
     /// `review`: what the host says after each call it asks about (`HostHooks.review`), when it asked for results too.
     func gate(tools: [String]?, review: (@Sendable (ToolCall, JSONValue, ToolOutput) async -> ToolOutput?)? = nil) -> ToolGate {
         lock.withLock { names = tools.map(Set.init) }
-        return ToolGate(decide: { [self] call, arguments in await decide(call, arguments) }, review: review)
+        var gate = ToolGate(decide: { [self] call, arguments in await decide(call, arguments) }, review: review)
+        // Requests and reviews are already correlated by id for concurrent all-read batches.
+        gate.supportsReadPhases = true
+        return gate
     }
 
     private func decide(_ call: ToolCall, _ arguments: JSONValue) async -> ToolGate.Decision {

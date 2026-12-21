@@ -38,11 +38,20 @@ struct CodemodeSchedulingTests {
         }
     }
 
-    @Test func readRunsOverlapBetweenMutationsAndReturnInCallOrder() async throws {
+    @Test(arguments: [true, false]) func readRunsOverlapBetweenMutationsAndReturnInCallOrder(gated: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = Workspace(root: root)
+        let audit = Probe()
+        var gate = ToolGate(decide: { call, _ in
+            await audit.record("allow " + call.id)
+            return .allow()
+        }, review: { call, _, _ in
+            await audit.record("review " + call.id)
+            return nil
+        })
+        gate.supportsReadPhases = true
         let reader = Reader(probe: Probe(), file: root.appendingPathComponent("file"))
         let tool = CodemodeTool(workspaceTools: [WriteTool(workspace: workspace), EditTool(workspace: workspace)])
             .includingHostTools([reader])
@@ -53,7 +62,17 @@ struct CodemodeSchedulingTests {
             .init(id: 4, name: "edit", arguments: #"{"path":"file","old_string":"before","new_string":"after"}"#),
             .init(id: 5, name: "probe", arguments: #"{"id":4}"#),
             .init(id: 6, name: "probe", arguments: #"{"id":5}"#),
-        ], gate: nil, parent: nil)
+        ], gate: gated ? gate : nil, parent: "job")
+        if gated {
+            let events = await audit.events
+            #expect(events.count == 12)
+            #expect(events.prefix(2) == ["allow job.1", "review job.1"])
+            #expect(events.dropFirst(6).prefix(2) == ["allow job.4", "review job.4"])
+            for id in [2, 3, 5, 6] {
+                let phase = id < 4 ? events[2..<6] : events[8..<12]
+                #expect(phase.filter { $0.hasSuffix(".\(id)") } == ["allow job.\(id)", "review job.\(id)"])
+            }
+        }
         #expect(replies.map(\.id) == [1, 2, 3, 4, 5, 6])
         #expect(replies.filter(\.error).map(\.content).isEmpty)
         #expect(replies[1...2].map(\.content) == ["2:before:2", "3:before:2"])

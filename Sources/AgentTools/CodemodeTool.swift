@@ -3,6 +3,7 @@ import AgentCore
 import Darwin
 import Foundation
 
+/// Scripts can touch multiple paths. The barrier allows a later check in the same response, never a race.
 public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
     private var tools: [String: any Tool]
 
@@ -24,8 +25,6 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
     }
 
     public let name = "codemode"
-    // Scripts can touch multiple paths. A barrier permits a following check in the same
-    // response while keeping every other tool outside the script’s execution window.
 
     /// pi's file tools, which Kestrel offers only inside scripts: `read`, `edit` and `write` as they are (`EditTool` takes
     /// pi's field names), and `grep` as `search`.
@@ -221,10 +220,9 @@ public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool {
     func runBatch(_ calls: [Call], gate: ToolGate?, parent: String?) async throws -> [Reply] {
         if calls.count == 1 { return [await invoke(calls[0], gate: gate, parent: parent)] }
 
-        // A mixed batch previously ran its gate decisions and reviews in strict call order.
-        // Hooks can have side effects, so only split mixed batches without a gate.
+        // Custom gates can depend on mixed batches being reviewed in call order.
         func isRead(_ call: Call) -> Bool { tools[call.name]?.isMutating == false }
-        let serialize = gate != nil && !calls.allSatisfy(isRead)
+        let serialize = gate?.supportsReadPhases == false && !calls.allSatisfy(isRead)
         var remaining = calls[...]
         var replies: [Reply] = []
         while let first = remaining.first {
