@@ -26,6 +26,16 @@ struct HostToolBridgeTests {
         }
     }
 
+    @Test func onlyExplicitHostReadsCanOverlapInScripts() throws {
+        let bridge = HostToolBridge { _ in }
+        for hint in ["", #","parallelRead":false"#, #","parallelRead":true"#] {
+            let wire = #"{"name":"lookup","description":"query","parameters":{},"codemode":true\#(hint)}"#
+            let definition = try JSONDecoder().decode(RPCHostTool.self, from: Data(wire.utf8))
+            #expect(HostTool(definition, bridge: bridge).isMutating == !hint.hasSuffix("true"))
+            #expect(try JSONDecoder().decode(RPCHostTool.self, from: JSONEncoder().encode(definition)) == definition)
+        }
+    }
+
     @Test func anAnswerWithPicturesReachesTheModelWithThem() async throws {
         let wire = Wire()
         let bridge = HostToolBridge { wire.add($0) }

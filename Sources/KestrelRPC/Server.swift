@@ -606,14 +606,7 @@ struct Server {
                 respond(id: id, command: "register_tools", success: false, error: "Tool names must not be empty")
                 return
             }
-            let hostTools = tools.map { definition in
-                HostTool(
-                    name: definition.name,
-                    description: definition.description,
-                    parameters: definition.parameters,
-                    bridge: bridge
-                )
-            }
+            let hostTools = tools.map { HostTool($0, bridge: bridge) }
             let approved = zip(tools, hostTools).filter { $0.0.codemode == true }
             let worker = thread.currentTools().compactMap { $0 as? CodemodeTool }.first
             let reserved = ["shell", "codemode", "read", "edit", "write", "search", "read_output", "then", "__proto__"]

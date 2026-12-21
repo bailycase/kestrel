@@ -32,6 +32,8 @@ public struct RPCHostTool: Sendable, Hashable, Codable {
     public var description: String
     public var parameters: JSONValue
     public var codemode: Bool?
+    /// Explicit scheduling hint from the registering host, not a grant of access. Absent means serialize in scripts.
+    public var parallelRead: Bool?
 
     public init(name: String, description: String, parameters: JSONValue, codemode: Bool? = nil) {
         self.codemode = codemode
