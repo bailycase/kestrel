@@ -27,6 +27,10 @@ public struct AgentConfig: Sendable {
     public var contextTrim: ContextTrim?
     /// Turns pictures into words for a model that can't view them (`ImageDescriber`); nil sends them as they are.
     public var imageDescriber: ImageDescriber?
+    /// Awaited before each model request with the conversation as it stands, which then ends with the user's message or
+    /// the latest tool results: a host may hold the run at that boundary (to hand it to another process) until it
+    /// returns. A stop while it waits ends the run there. Nil never holds.
+    public var beforeRequest: (@Sendable ([Message]) async -> Void)?
     package var streamsToolOutput = true
     package var recordTurnTimings = false
     // Called for each actual summary request, even if its result is discarded.
@@ -233,6 +237,9 @@ public enum AgentEvent: Sendable {
     case contextMessage(Message)
     case compactionStarted
     case compactionFinished(tokensAfter: Int, context: [Message]?)
+    /// The run reached a boundary before its next model request and asks `AgentConfig.beforeRequest`. Sent only when
+    /// there is one, so a reader that marks the point sees it after every event before it.
+    case boundary
     case sessionWriteFailed(String)
     case finished(RunResult)
 }
@@ -382,6 +389,14 @@ public enum AgentLoop {
             if Task.isCancelled || shouldStop() {
                 failure = .cancelled
                 break
+            }
+            if let hold = config.beforeRequest {
+                emit(.boundary)
+                await hold(conversation)
+                if Task.isCancelled || shouldStop() {
+                    failure = .cancelled
+                    break
+                }
             }
             stats.turns += 1
             let modelBefore = stats.providerDuration

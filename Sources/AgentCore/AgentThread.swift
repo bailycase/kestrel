@@ -142,7 +142,12 @@ public enum ThreadEvent: Sendable {
     case toolOutput(callID: String, chunk: String)
     case toolFinished(ToolMessage)
     case compactionStarted
+    /// What a compaction left of the model's context: its summary, and how many of the latest messages it kept after it.
+    /// Sent just before `compactionFinished`, and only when the context was replaced.
+    case compacted(summary: String, keptMessages: Int)
     case compactionFinished(tokensAfter: Int)
+    /// The run reached a boundary before its next model request (`AgentEvent.boundary`).
+    case boundary
     /// What is still waiting to be delivered, sent whenever either queue changes.
     case queueChanged(steering: [String], followUp: [String])
     case runFinished(RunResult)
@@ -201,6 +206,7 @@ public final class AgentThread: @unchecked Sendable {
     private var tools: [any Tool]
     private var systemPrompt: String
     private var toolGate: ToolGate?
+    private var beforeRequest: (@Sendable ([Message]) async -> Void)?
     private let maxTurns: Int
     private let compaction: CompactionPolicy?
     private let outputStore: ToolOutputStore?
@@ -322,6 +328,11 @@ public final class AgentThread: @unchecked Sendable {
         lock.unlock()
         try? session?.record(.userMessage(.user(message.content)))
         return .appended
+    }
+
+    /// Awaited before each model request of the runs that start after this (`AgentConfig.beforeRequest`); nil holds nothing.
+    public func setBeforeRequest(_ hook: (@Sendable ([Message]) async -> Void)?) {
+        lock.withLock { beforeRequest = hook }
     }
 
     public func currentTools() -> [any Tool] {
@@ -518,6 +529,9 @@ public final class AgentThread: @unchecked Sendable {
     /// is `.ready`). Otherwise there is nothing to continue, and the stream says so with `.failed(.invalidInput)`.
     public func resume() -> AsyncStream<ThreadEvent> { start([]) }
 
+    /// Whether `resume` has something to continue: the conversation ends with the user's message or a tool's result.
+    public var canResume: Bool { lock.withLock { history.last?.isUserOrTool == true } }
+
     /// A run that starts with `first`, or that continues the conversation as it is when there is none.
     private func start(_ first: [Entry]) -> AsyncStream<ThreadEvent> {
         AsyncStream { continuation in
@@ -528,16 +542,16 @@ public final class AgentThread: @unchecked Sendable {
                 continuation.finish()
                 return
             }
+            if first.isEmpty, history.last?.isUserOrTool != true {
+                lock.unlock()
+                continuation.yield(.failed(.invalidInput("nothing to continue: the conversation does not end with a message or a tool result")))
+                continuation.finish()
+                return
+            }
             let id = UUID()
             runID = id
             stopRequested = false
             stopFlag.reset()
-            if first.isEmpty, history.last.map({ if case .assistant = $0 { false } else { true } }) != true {
-                lock.unlock()
-                continuation.yield(.failed(.invalidInput("there is nothing to continue: the conversation does not end with a message or a tool result")))
-                continuation.finish()
-                return
-            }
             history.append(contentsOf: first.compactMap(\.message))
             sink = continuation
             lock.unlock()
@@ -573,6 +587,7 @@ public final class AgentThread: @unchecked Sendable {
                             trimGeneration = trim.generation
                             appendOnlyProvider = (provider as? any RunScopedChatProvider)?.forAppendOnlyRun(reusing: nil)
                         }
+                        config.beforeRequest = beforeRequest
                         let offered = hiddenTools.isEmpty ? self.tools : self.tools.filter { !hiddenTools.contains($0.name) }
                         return (history, config, offered, appendOnlyProvider)
                     }
@@ -625,10 +640,17 @@ public final class AgentThread: @unchecked Sendable {
                         case .compactionStarted:
                             continuation.yield(.compactionStarted)
                         case .compactionFinished(let tokensAfter, let context):
-                            if let context { self.replaceHistory(context); self.setContextTokens(tokensAfter) }
+                            if let context {
+                                self.replaceHistory(context)
+                                self.setContextTokens(tokensAfter)
+                                let (summary, kept) = Self.summary(of: context)
+                                continuation.yield(.compacted(summary: summary, keptMessages: kept))
+                            }
                             continuation.yield(.compactionFinished(tokensAfter: tokensAfter))
                         case .retry:
                             break
+                        case .boundary:
+                            continuation.yield(.boundary)
                         case .sessionWriteFailed(let message):
                             continuation.yield(.sessionWriteFailed(message))
                         case .finished(let runResult):
@@ -700,6 +722,12 @@ public final class AgentThread: @unchecked Sendable {
             estimatedTokensAfter: after,
             context: flushContext()
         )
+    }
+
+    /// The summary a compacted context starts with and how many messages follow it.
+    package static func summary(of context: [Message]) -> (summary: String, kept: Int) {
+        guard case .user(let first) = context.first, first.hasPrefix(Compactor.summaryPrefix) else { return ("", context.count) }
+        return (String(first.dropFirst(Compactor.summaryPrefix.count)), context.count - 1)
     }
 
     private func beginCompacting() -> Bool {

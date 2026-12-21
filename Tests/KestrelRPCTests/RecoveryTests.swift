@@ -25,6 +25,6 @@ struct RecoveryTests {
     @Test func aDigestIsStableAndNamesItsParts() {
         #expect(Recovery.digest("a", "b") == Recovery.digest("a", "b"))
         #expect(Recovery.digest("a", "b") != Recovery.digest("ab"))
-        #expect(Recovery.digest("a").count == 32)
+        #expect(Recovery.digest("a").count == 64)
     }
 }

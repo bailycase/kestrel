@@ -70,6 +70,8 @@ struct Server {
     let maxOutput: Int
     /// Nil where the provider has no speeds.
     let speed: ServiceTierSetting?
+    /// A host's hold at the run's next boundary (`hold_at_boundary`).
+    let hold: BoundaryHold
 
     private let catalogRequests = DispatchGroup()
 
@@ -172,8 +174,15 @@ struct Server {
                 respond(id: id, command: "fork_session", success: false, error: error.localizedDescription)
             }
             return
+        case "hold_at_boundary":
+            // While on, a run holds before its next model request at a boundary another harness can continue from, and
+            // says so (`boundary_held`); off lets a held run go on.
+            hold.set(HostHooks.flag(raw["enabled"]) ?? true)
+            respond(id: id, command: "hold_at_boundary", data: ["holding": hold.isHolding])
+            return
         case "get_restart_recovery":
-            respond(id: id, command: "get_restart_recovery", data: restartCheckpoint())
+            respond(id: id, command: "get_restart_recovery",
+                    data: Recovery.restartState(thread: thread, transcript: transcript, recovery: recovery, sessionID: sessionID))
             return
         case "recover_checkpoint", "resume_session":
             continueTurn(raw, id: id, command: type ?? "")
@@ -190,7 +199,8 @@ struct Server {
                 "tools": thread.currentTools().map(\.name),
                 "codemodeHostTools": thread.currentTools().contains { $0 is CodemodeTool },
                 "hostTools": allowHostTools, "hostToolBlocks": true, "hostToolCancel": true, "toolGate": true, "toolResultGate": true,
-                "settleGate": true, "inputGate": true, "customMessages": true, "contextMessages": true, "complete": true, "hostCommands": true, "hiddenTools": true, "contextTrim": true, "compaction": true, "imageDescriber": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true, "checkpointRecovery": true, "readOnly": true,
+                "settleGate": true, "inputGate": true, "customMessages": true, "contextMessages": true, "complete": true, "hostCommands": true, "hiddenTools": true, "contextTrim": true, "compaction": true, "imageDescriber": true, "instructions": true, "commands": true, "promptImages": true, "systemPromptFile": true,
+                "checkpointRecovery": true, "restartRecovery": true, "holdAtBoundary": true, "seedHistory": true, "readOnly": true,
                 "auth": providerID == "openai" ? "chatgpt" : providerID == "gemini" ? "google-cloud" : useAnthropicHelper ? "credential-helper" : "api-key"
             ])
             return
@@ -429,6 +439,7 @@ struct Server {
             runPrompt(message, images: attachments)
         case .abort:
             thread.abort()
+            hold.releaseAll()
             // A host tool may still be waiting for its answer; release it so the
             // run can settle instead of sitting until the timeout.
             bridge.failAll("the run was aborted", notify: "aborted")
@@ -478,7 +489,9 @@ struct Server {
                         "tokensBefore": .number(Double(outcome.tokensBefore)),
                         "estimatedTokensAfter": .number(Double(outcome.estimatedTokensAfter)),
                     ])
-                    transcript.append(Transcript.compactionSummary(outcome.summary, tokensBefore: outcome.tokensBefore, at: transcript.stamp()))
+                    let kept = AgentThread.summary(of: thread.messages())
+                    transcript.append(Transcript.compactionSummary(kept.summary, tokensBefore: outcome.tokensBefore,
+                                                                   keptMessages: kept.kept, at: transcript.stamp()))
                     out.event(.compactionEnd(reason: "manual", result: result, aborted: false, willRetry: false, errorMessage: nil))
                     for message in outcome.context { show(message) }
                     respond(
@@ -599,78 +612,45 @@ struct Server {
 
     // MARK: - Continuing a turn
 
-    /// The failed or stopped turn a person's Continue goes on with (`get_state`'s `checkpointRecovery`): the transcript's newest
-    /// message is the assistant's error or stop, and the conversation ends with input the model hasn't answered.
-    private func failureCheckpoint() -> [String: Any] {
-        switch thread.continuation() {
-        case .busy: return ["version": 1, "refusal": "recovery_busy"]
-        case .uncertainTool: return ["version": 1, "refusal": "recovery_uncertain_tool"]
-        case .complete: return ["version": 1, "refusal": "recovery_not_failed"]
-        case .ready(let records):
-            guard let last = transcript.lastMessage(), last["role"] as? String == "assistant",
-                  ["error", "aborted"].contains(last["stopReason"] as? String ?? ""),
-                  let time = (last["timestamp"] as? NSNumber)?.int64Value else { return ["version": 1, "refusal": "recovery_not_failed"] }
-            let failed = "failure:\(time)"
-            if recovery.consumed(failed) { return ["version": 1, "refusal": "recovery_consumed"] }
-            return ["version": 1, "checkpoint": ["token": Recovery.digest(sessionID, "failure", failed, String(records)), "failedEntryID": failed]]
-        }
-    }
-
-    /// What a host that restarted may go on with: a turn the process ending cut short, its input recorded and not yet answered.
-    /// The fence names the conversation as it stands, so a host continues only the one it saw.
-    private func restartCheckpoint() -> [String: Any] {
-        switch thread.continuation() {
-        case .busy: return ["version": 1, "refusal": "recovery_busy"]
-        case .uncertainTool: return ["version": 1, "refusal": "recovery_uncertain_tool"]
-        case .complete: return ["version": 1, "refusal": "recovery_completed"]
-        case .ready(let records):
-            let last = transcript.lastMessage()
-            let leaf = "\(last?["role"] as? String ?? "none"):\((last?["timestamp"] as? NSNumber)?.int64Value ?? 0)"
-            return ["version": 1, "checkpoint": ["token": Recovery.digest(sessionID, "restart", leaf, String(records)),
-                                                 "fence": Recovery.digest(sessionID, leaf, String(records)), "leafID": leaf]]
-        }
-    }
-
-    /// `recover_checkpoint` (a failure's Continue) and `resume_session` (after a restart): the continuation the token names runs
-    /// once, its receipt saved first. A repeated operation answers with its receipt and runs nothing.
+    /// `recover_checkpoint` (a failure's Continue) and `resume_session` (after a restart, or a hand-off from another
+    /// harness): the continuation the token names runs once, its receipt saved first. The same operation asked again
+    /// answers with its receipt and runs nothing; under another token it is refused.
     private func continueTurn(_ raw: [String: Any], id: String?, command: String) {
-        let operation = raw["operationID"] as? String ?? "", token = raw["token"] as? String ?? ""
-        guard !operation.isEmpty, !token.isEmpty else {
-            respond(id: id, command: command, success: false, error: "recovery_invalid")
-            return
-        }
+        func refuse(_ reason: String) { respond(id: id, command: command, success: false, error: reason) }
+        let operation = (raw["operationID"] as? String ?? "").lowercased(), token = raw["token"] as? String ?? ""
+        guard !operation.isEmpty, !token.isEmpty else { return refuse("recovery_invalid") }
         if let previous = recovery.receipt(operation) {
-            respond(id: id, command: command, success: previous["token"] as? String == token, data: previous)
-            return
+            guard previous["token"] as? String == token else { return refuse("recovery_operation_conflict") }
+            return respond(id: id, command: command, success: previous["state"] as? String != "refused", data: previous)
         }
         let restart = command == "resume_session"
-        let checkpoint = restart ? restartCheckpoint() : failureCheckpoint()
+        let checkpoint = restart
+            ? Recovery.restartState(thread: thread, transcript: transcript, recovery: recovery, sessionID: sessionID)
+            : Recovery.failureState(thread: thread, transcript: transcript, recovery: recovery, sessionID: sessionID)
         guard let point = checkpoint["checkpoint"] as? [String: Any], point["token"] as? String == token else {
             let refusal = checkpoint["refusal"] as? String ?? "recovery_stale"
             if refusal == "recovery_busy" {
                 // A definite refusal the host may read back and try again after.
                 try? recovery.record(["operationID": operation, "token": token, "sessionID": sessionID, "state": "refused", "error": refusal])
             }
-            respond(id: id, command: command, success: false, error: refusal)
-            return
+            return refuse(refusal)
         }
+        let count = transcript.position.count
         var receipt: [String: Any] = ["operationID": operation, "token": token, "sessionID": sessionID, "state": "accepted",
-                                      "kind": restart ? "restart" : "failure"]
+                                      "kind": restart ? "restart" : "failure", "transcriptCount": count]
         if let failed = point["failedEntryID"] { receipt["failedEntryID"] = failed }
-        if let leaf = point["leafID"] { receipt["leafID"] = leaf; receipt["failedEntryID"] = leaf }
-        do { try recovery.record(receipt) } catch {
-            respond(id: id, command: command, success: false, error: "recovery_unavailable")
-            return
-        }
+        if let leaf = point["leafID"] { receipt["leafID"] = leaf }
+        // Written before the run can call a model: a crash from here on reads as an unknown outcome, never a reason to run again.
+        do { try recovery.record(receipt) } catch { return refuse("recovery_unavailable") }
         let stream = thread.resume()
         respond(id: id, command: command, data: receipt)
         let recovery = recovery
-        run(stream) { recovery.settle(operation) }
+        run(stream) { _ in recovery.settle(operation) }
     }
 
     /// Streams a run to the host as its events come: the events of `stream` as pi's RPC names them, each message saved in
-    /// the transcript. `settled` runs once it ends.
-    private func run(_ stream: AsyncStream<ThreadEvent>, settled: (@Sendable () -> Void)? = nil) {
+    /// the transcript. `settled` runs once it ends, with whether it was stopped.
+    private func run(_ stream: AsyncStream<ThreadEvent>, settled: (@Sendable (Bool) -> Void)? = nil) {
         out.object(["type": "agent_start"])
         out.object(["type": "turn_start"])
 
@@ -684,6 +664,7 @@ struct Server {
             var turnAssistant: [String: Any]?
             var toolResults: [[String: Any]] = []
             var decodedArguments: [String: (raw: String, parsed: JSONValue?)] = [:]
+            var compacted: (summary: String, kept: Int)?
 
             func arguments(for call: ToolCall) -> JSONValue? {
                 // Stream completion, the assistant message and tool start all expose the same arguments.
@@ -819,12 +800,19 @@ struct Server {
                     out.object(["type": "message_end", "message": result])
                 case .compactionStarted:
                     out.event(.compactionStart(reason: "auto"))
+                case .compacted(let summary, let kept):
+                    compacted = (summary, kept)
+                case .boundary:
+                    hold.pass()
                 case .compactionFinished(let tokensAfter):
-                    transcript.append(Transcript.compactionSummary("", tokensBefore: lastContextTokens, at: transcript.stamp()))
+                    let summary = compacted?.summary ?? ""
+                    transcript.append(Transcript.compactionSummary(summary, tokensBefore: lastContextTokens,
+                                                                   keptMessages: compacted?.kept, at: transcript.stamp()))
+                    compacted = nil
                     out.event(.compactionEnd(
                         reason: "auto",
                         result: .object([
-                            "summary": .string(""),
+                            "summary": .string(summary),
                             "tokensBefore": .number(Double(lastContextTokens)),
                             "estimatedTokensAfter": .number(Double(tokensAfter))
                         ]),
@@ -852,10 +840,10 @@ struct Server {
                 case .queueChanged(let steering, let followUp):
                     out.event(.queueUpdate(steering: steering, followUp: followUp))
                 case .settled(let aborted):
-                    settled?()
                     transcript.settlePromises()
                     out.object(["type": "agent_end", "messages": lastAssistant.map { [$0] } ?? []])
                     out.event(.agentSettled(aborted: aborted))
+                    settled?(aborted)
                 case .failed:
                     break
                 case .sessionWriteFailed(let message):
@@ -961,7 +949,7 @@ struct Server {
         if let file = sessionFile {
             data["sessionFile"] = file.path
         }
-        data["checkpointRecovery"] = failureCheckpoint()
+        data["checkpointRecovery"] = Recovery.failureState(thread: thread, transcript: transcript, recovery: recovery, sessionID: sessionID)
         return data
     }
 
@@ -1045,6 +1033,8 @@ struct Launch {
     var mcpCommands: [String] = []
     var mcpTimeout: Double = 30
     var cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    /// Another harness's conversation to take into the session before serving it (`SeedHistory`).
+    var seedHistory: URL?
 
     /// `apiKeys` are keys a host holds in memory, by provider ID. One is used only for that provider's own fixed
     /// endpoint, and never when this launch names its own base URL or key.
@@ -1145,6 +1135,8 @@ struct Launch {
                 if let raw = next("--mcp-timeout"), let value = Double(raw), value > 0 { launch.mcpTimeout = value }
             case "--cwd":
                 if let raw = next("--cwd") { launch.cwd = URL(fileURLWithPath: raw) }
+            case "--seed-history":
+                if let raw = next("--seed-history") { launch.seedHistory = URL(fileURLWithPath: raw) }
             default:
                 break
             }
@@ -1356,6 +1348,14 @@ public enum KestrelServer {
 
         let session: SessionStore?
         do {
+            // The seed goes into the session before it is opened to serve, so the thread starts with all of it.
+            if let seed = launch.seedHistory {
+                guard let directory = launch.sessionDirectory else { throw SeedHistory.Failure(description: "--seed-history needs a session") }
+                let url = try SessionStore.path(in: directory, id: launch.sessionID)
+                let store = try SessionStore(url: url, id: launch.sessionID, workingDirectory: launch.cwd)
+                let seeded = Transcript(session: store, provider: launch.providerLabel ?? launch.providerID ?? "deepseek", model: launch.model)
+                try SeedHistory.apply(seed, session: store, transcript: seeded)
+            }
             session = try launch.sessionDirectory.map { directory in
                 let url = try SessionStore.path(in: directory, id: launch.sessionID)
                 return try SessionStore(url: url, id: launch.sessionID, workingDirectory: launch.cwd)
@@ -1497,6 +1497,8 @@ public enum KestrelServer {
         }
         let out = Output()
         let bridge = HostToolBridge(timeout: launch.hostToolTimeout) { record in out.object(record) }
+        let hold = BoundaryHold { out.object(["type": "boundary_held", "sessionId": launch.sessionID]) }
+        thread.setBeforeRequest { conversation in await hold.wait(conversation) }
         let gate = HostGate(timeout: launch.hostToolTimeout) { record in out.object(record) }
         let hooks = HostHooks(timeout: launch.hostToolTimeout) { record in out.object(record) }
         Server(
@@ -1518,7 +1520,8 @@ public enum KestrelServer {
             recovery: Recovery(session: sessionFile),
             contextWindow: contextWindow,
             maxOutput: ModelCatalog.model(id: launch.model)?.maxOutputTokens ?? 384_000,
-            speed: speed
+            speed: speed,
+            hold: hold
         ).run()
         exit(0)
     }
