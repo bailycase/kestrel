@@ -1,10 +1,14 @@
-# Kestrel
+<p align="center">
+  <img src="branding/kestrel.png" width="144" alt="Kestrel logo">
+</p>
 
-A small, macOS-native coding agent written in Swift. It streams from an
-OpenAI-compatible `/chat/completions` endpoint, uses an eligible ChatGPT plan
-through OpenAI's Responses API. Kestrel runs tools in your terminal.
+<h1 align="center">Kestrel</h1>
 
-One command:
+<p align="center"><em>Small wings. Sharp eyes.</em></p>
+
+Kestrel is a lightweight coding agent written in Swift for the macOS terminal. It reads and edits files, runs commands, and streams responses using an eligible [ChatGPT plan](#use-your-chatgpt-plan) or an [OpenAI-compatible provider](#provider-setup).
+
+## Quick start
 
 ```sh
 swift build -c release --product kestrel

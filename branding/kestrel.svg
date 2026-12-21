@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="110 125 1040 1040" width="24" height="24">
+<title>Kestrel</title>
+<linearGradient id="kc" x1=".2" y1=".8" x2=".9" y2=".1"><stop stop-color="#233d68"/><stop offset=".55" stop-color="#344c73"/><stop offset="1" stop-color="#819ec4"/></linearGradient>
+<linearGradient id="kf" x2="1" y2=".6"><stop stop-color="#ff7723"/><stop offset="1" stop-color="#b82d1b"/></linearGradient>
+<linearGradient id="kn" x2=".4" y2="1"><stop stop-color="#182940"/><stop offset="1" stop-color="#354967"/></linearGradient>
+<linearGradient id="kh" x1=".1" y1=".74" x2=".75" y2=".27"><stop stop-color="#ff7923"/><stop offset=".22" stop-color="#ed6222"/><stop offset=".56" stop-color="#365789"/><stop offset="1" stop-color="#449de0"/></linearGradient>
+<radialGradient id="kb"><stop stop-color="#fff4dc"/><stop offset=".8" stop-color="#ffe6be"/><stop offset="1" stop-color="#edbb86"/></radialGradient>
+<path fill="url(#kb)" d="M350 734L540 356L830 333L1008 493L988 641C818 668 818 808 877 909Q927 1003 924 1099Z"/>
+<path fill="#132945" d="M170 855C180 716 333 573 220 453L434 583L421 691Z"/>
+<path fill="url(#kn)" d="M331 421L648 317L799 410C711 376 670 432 568 456L621 455C474 520 531 661 377 715Z"/>
+<path fill="url(#kf)" d="M170 855C414 574 638 817 749 884Q896 996 924 1099Q801 1072 691 1040L718 1085C391 1060 463 899 170 855"/>
+<path fill="#a31d18" opacity=".45" d="M170 855C423 765 542 956 718 1085C391 1060 463 899 170 855"/>
+<path fill="#ff7223" d="M170 855C203 786 324 695 387 624Q402 609 386 595L220 453Q253 385 324 327C359 465 547 571 447 654C363 727 231 771 170 855"/>
+<path fill="url(#kn)" d="M746 535Q794 555 859 524C761 592 687 774 739 878C635 774 661 604 746 531"/>
+<ellipse cx="784" cy="465" rx="71" ry="68" fill="#241e24"/>
+<circle cx="799" cy="472" r="38" fill="#16151b"/>
+<ellipse cx="781" cy="440" rx="18" ry="14" fill="#fff8ea"/>
+<path fill="url(#kh)" d="M220 453C395 107 909 107 1010 501L956 519C793 318 567 402 433 432Q309 456 220 453"/>
+<path fill="url(#kc)" d="M849 603Q959 586 1020 510Q1140 598 1045 702Q1048 642 979 645Q928 587 849 603"/>
+<path fill="#ffb73e" d="M835 608C904 580 936 588 956 515Q980 461 1026 511C977 600 898 589 835 608"/>
+<ellipse cx="989" cy="530" rx="17" ry="9" transform="rotate(-40 989 530)" fill="#955522"/>
+</svg>
