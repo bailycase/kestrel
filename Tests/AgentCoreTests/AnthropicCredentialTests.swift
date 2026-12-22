@@ -142,6 +142,22 @@ struct AnthropicCredentialTests {
         #expect(toolResultBlocks.first?["tool_use_id"] == .string("tool-1"))
     }
 
+    /// Anthropic answers 400 to an error result holding an image, and the history would repeat it on every turn.
+    @Test func aFailedResultWithAnImageIsNotSentAsAnError() {
+        func block(_ images: [ImageAttachment]?) -> JSONValue? {
+            let wire = AnthropicProvider.wireMessages([
+                .tool(ToolMessage(callID: "tool-1", name: "shot", content: "It failed", isError: true, images: images)),
+            ])
+            guard case .array(let blocks)? = wire.first?["content"] else { return nil }
+            return blocks.first
+        }
+        #expect(block(nil)?["is_error"] == .bool(true))
+        let shown = block([ImageAttachment(data: "aGk=", mimeType: "image/png")])
+        #expect(shown?["is_error"] == nil)
+        guard case .array(let content)? = shown?["content"] else { Issue.record("missing content"); return }
+        #expect(content.count == 2 && content[0]["text"] == .string("It failed") && content[1]["type"] == .string("image"))
+    }
+
     @Test func mapsErrorsAndSendsNothingWithoutACredential() async {
         let overflow = AnthropicProvider.responseError(
             body: Data(#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 205000 tokens > 200000 maximum"}}"#.utf8),

@@ -176,7 +176,9 @@ package struct AnthropicProvider: ChatProvider {
                         ["type": .string("image"), "source": ["type": .string("base64"), "media_type": .string($0.mimeType), "data": .string($0.data)]]
                     })
                 }
-                if result.isError { block["is_error"] = .bool(true) }
+                // Anthropic refuses an error result that holds anything but text, and the refused request would be
+                // replayed on every later turn. The images matter more than the flag; the text still says it failed.
+                if result.isError, result.images?.isEmpty ?? true { block["is_error"] = .bool(true) }
                 appendUser([.object(block)])
             }
         }
