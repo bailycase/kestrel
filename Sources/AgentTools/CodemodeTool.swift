@@ -3,7 +3,15 @@ import AgentCore
 import Darwin
 import Foundation
 
-public struct CodemodeTool: Tool, ScriptInputTool {
+/// Scripts can touch multiple paths. The barrier allows a later check in the same response, never a race.
+public struct CodemodeTool: ToolBatchBarrier, ScriptInputTool, GatedScriptTool {
+    package func includingShell(_ shell: any Tool) -> any Tool {
+        guard let shell = shell as? ShellTool else { return self }
+        var copy = self
+        copy.tools[shell.name] = shell
+        return copy
+    }
+
     private var tools: [String: any Tool]
 
     package func includingHostTools(_ approved: [any Tool]) -> Self {
@@ -24,7 +32,6 @@ public struct CodemodeTool: Tool, ScriptInputTool {
     }
 
     public let name = "codemode"
-    public let requiresExclusiveTurn = true
 
     /// pi's file tools, which Kestrel offers only inside scripts: `read`, `edit` and `write` as they are (`EditTool` takes
     /// pi's field names), and `grep` as `search`.
@@ -40,18 +47,18 @@ public struct CodemodeTool: Tool, ScriptInputTool {
     }
     public var description: String {
         let signatures = [
-            "read": "read({path, from?, offset?, limit?}) — start at first line containing literal from (80 lines by default) or 1-based offset. Use from to jump straight to a definition.",
+            "shell": "shell({command, timeout?}) — gated workspace command; seconds, rejects on failure",
+            "read": "read({path, from?, offset?, limit?}) — start at literal from (default 80 lines) or 1-based offset",
             "search": "search({pattern, path?, glob?, context?}) — regex matches with file and line",
             "edit": "edit({path, old_string, new_string, replace_all?}) or edit({path, edits: [{old_string, new_string, replace_all?}]}) — exact replacements",
             "write": "write({path, content}) — create or replace a file. In JS template strings escape inner backticks, including in comments and docstrings.",
             "read_output": "read_output({call_id, offset?, limit?}) — page spilled output by 1-based line",
         ]
         return """
-        Use this tool for file work. Run an async JavaScript function body; call codemode alone in the turn.
-        Use await for dependencies and Promise.all or Promise.allSettled for independent reads.
-        Combine related calls when you can decide the next step from the result in JavaScript.
-        Calls return text or reject on errors. Use text(value), console.log, or return to show only what matters.
-        No direct filesystem, shell, network, or timers. Use shell separately for builds and tests.
+        Async JS body. Combine reads, checks and edits; throw on unexpected input before writing.
+        Await dependencies; Promise.all independent reads. Calls return text or reject. Use text(value), console.log or return.
+        Top-level scripts and commands run in order.
+        No direct filesystem, process, network, or timer APIs. \(tools["shell"] == nil ? "Follow with shell after_success:true in the same response to check only on success." : "Use await tools.shell({command}) inside scripts (default 30s); top-level shell for long commands.")
         """ + "\n" + tools.keys.sorted().compactMap { name in signatures[name].map { "tools." + $0 } ?? "tools.\(name)(args) — see registered \(name) tool" }.joined(separator: "\n")
     }
     public var parameters: JSONValue {
@@ -77,14 +84,14 @@ public struct CodemodeTool: Tool, ScriptInputTool {
     }
 
     private struct Start: Encodable { let script: String; let names: [String] }
+    struct Call: Decodable { let id: Int; let name: String; let arguments: String }
     private struct Frame: Decodable {
-        struct Call: Decodable { let id: Int; let name: String; let arguments: String }
         let done: Bool
         let error: String?
         let output: String
         let calls: [Call]
     }
-    private struct Reply: Encodable { let id: Int; let error: Bool; let content: String }
+    struct Reply: Encodable { let id: Int; let error: Bool; let content: String }
 
     private func run(_ script: String, timeout: Int64, gate: ToolGate? = nil, parent: String? = nil) async throws -> ToolOutput {
         let clock = ContinuousClock()
@@ -175,9 +182,11 @@ public struct CodemodeTool: Tool, ScriptInputTool {
                 } catch { stream.finish(throwing: error) }
             }
         }
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
         func send(_ frame: some Encodable) throws {
             try Task.checkCancellation()
-            var bytes = try JSONEncoder().encode(frame)
+            var bytes = try encoder.encode(frame)
             bytes.append(10)
             try writer.write(contentsOf: bytes)
         }
@@ -187,7 +196,7 @@ public struct CodemodeTool: Tool, ScriptInputTool {
         var changedRoot: URL?
         for try await data in lines {
             try Task.checkCancellation()
-            let frame = try JSONDecoder().decode(Frame.self, from: data)
+            let frame = try decoder.decode(Frame.self, from: data)
             if frame.done {
                 let output = frame.output.isEmpty ? "" : "\n" + frame.output
                 if let error = frame.error { return .error("Script failed: \(error)" + output) }
@@ -203,26 +212,7 @@ public struct CodemodeTool: Tool, ScriptInputTool {
                 throw ToolError.failed("invalid codemode tool batch")
             }
             callCount += frame.calls.count
-            let replies: [Reply]
-            if frame.calls.count == 1 {
-                replies = [await invoke(frame.calls[0], gate: gate, parent: parent)]
-            } else if frame.calls.contains(where: { tools[$0.name]?.isMutating == true }) {
-                // Serialize mixed batches so a mutation cannot race a sibling read or edit.
-                var ordered: [Reply] = []
-                for call in frame.calls {
-                    try Task.checkCancellation()
-                    ordered.append(await invoke(call, gate: gate, parent: parent))
-                }
-                replies = ordered
-            } else {
-                let parallelLanes = frame.calls.count
-                replies = await withTaskGroup(of: Reply.self) { group in
-                    for call in frame.calls { group.addTask { await invoke(call, parallelLanes: parallelLanes, gate: gate, parent: parent) } }
-                    var completed: [Reply] = []
-                    for await reply in group { completed.append(reply) }
-                    return completed.sorted { $0.id < $1.id }
-                }
-            }
+            let replies = try await runBatch(frame.calls, gate: gate, parent: parent)
             for (call, reply) in zip(frame.calls, replies) where !reply.error && changedRoot == nil {
                 if let write = tools[call.name] as? WriteTool {
                     changedRoot = write.workspace.root
@@ -234,6 +224,38 @@ public struct CodemodeTool: Tool, ScriptInputTool {
         }
         try Task.checkCancellation()
         throw ToolError.failed("codemode worker exited without a result")
+    }
+
+    func runBatch(_ calls: [Call], gate: ToolGate?, parent: String?) async throws -> [Reply] {
+        if calls.count == 1 { return [await invoke(calls[0], gate: gate, parent: parent)] }
+
+        // Custom gates can depend on mixed batches being reviewed in call order.
+        func isRead(_ call: Call) -> Bool { tools[call.name]?.isMutating == false }
+        let serialize = gate?.supportsReadPhases == false && !calls.allSatisfy(isRead)
+        var remaining = calls[...]
+        var replies: [Reply] = []
+        replies.reserveCapacity(calls.count)
+        while let first = remaining.first {
+            try Task.checkCancellation()
+            let width = serialize ? 1 : remaining.prefix(while: isRead).count
+            guard width > 1 else {
+                // A mutation (or unknown tool) always runs alone, after all preceding reads.
+                replies.append(await invoke(first, gate: gate, parent: parent))
+                remaining.removeFirst()
+                continue
+            }
+            let reads = remaining.prefix(width)
+            await withTaskGroup(of: Reply.self) { group in
+                for call in reads {
+                    group.addTask { await invoke(call, parallelLanes: width, gate: gate, parent: parent) }
+                }
+                let start = replies.endIndex
+                for await reply in group { replies.append(reply) }
+                replies[start...].sort { $0.id < $1.id }
+            }
+            remaining.removeFirst(width)
+        }
+        return replies
     }
 
     private static func missingGitMetadata(_ root: URL) -> Bool {
@@ -249,13 +271,19 @@ public struct CodemodeTool: Tool, ScriptInputTool {
 
     /// A script's call to a tool: the host's gate is asked about it as about any call (`<parent>.<n>`), so a permission
     /// rule or hook covers what a script does too.
-    private func invoke(_ call: Frame.Call, parallelLanes: Int = 1, gate: ToolGate?, parent: String?) async -> Reply {
+    private func invoke(_ call: Call, parallelLanes: Int = 1, gate: ToolGate?, parent: String?) async -> Reply {
         do {
             try Task.checkCancellation()
             guard let tool = tools[call.name] else { throw ToolError.failed("tool is not available in codemode") }
+            if tool is ShellTool, gate?.allowsScriptShell != true {
+                throw ToolError.failed("script shell requires the host gate")
+            }
             guard call.arguments.utf8.count <= 256 * 1024,
                   case .object(let fields) = try JSONValue.parse(call.arguments) else {
                 throw ToolError.invalidArguments("expected a bounded JSON object")
+            }
+            if tool is ShellTool, fields["after_success"] != nil {
+                throw ToolError.invalidArguments("after_success applies only to top-level shell calls; await dependent script calls instead")
             }
             if shouldStop() { throw CancellationError() }
             var context = ToolContext.silent

@@ -26,6 +26,46 @@ struct HostToolBridgeTests {
         }
     }
 
+    @Test func scriptShellNeedsAnExplicitUnrestrictedFullGate() {
+        let optIn: [String: Any] = ["enabled": true, "results": true, "scriptShell": true]
+        #expect(Server.allowsScriptShell(optIn, child: false))
+        #expect(!Server.allowsScriptShell(optIn, child: true))
+        for name in optIn.keys {
+            for value: Any? in [nil, false, 1, "true"] {
+                var invalid = optIn
+                invalid[name] = value
+                #expect(!Server.allowsScriptShell(invalid, child: false))
+            }
+        }
+        var filtered = optIn
+        filtered["tools"] = ["codemode", "shell"]
+        #expect(!Server.allowsScriptShell(filtered, child: false))
+    }
+
+    @Test func laterFilteredGateCannotBypassAnInFlightScriptDecision() async throws {
+        let wire = Wire()
+        let host = HostGate(timeout: 10) { wire.add($0) }
+        let active = host.gate(tools: nil)
+        _ = host.gate(tools: ["read"])
+        let command = ToolCall(id: "script.1", name: "shell", arguments: "{}")
+        let request = Task { await active.decide(command, [:]) }
+        try await waitFor { !wire.all.isEmpty }
+        let id = try #require(wire.all.first?["id"] as? String)
+        host.respond(id: id, action: "deny", reason: "blocked", arguments: nil)
+        #expect(await request.value == .deny("blocked"))
+    }
+
+    @Test func onlyExplicitHostReadsCanOverlapInScripts() throws {
+        let bridge = HostToolBridge { _ in }
+        for hint in ["", #","parallelRead":false"#, #","parallelRead":true"#] {
+            let wire = #"{"name":"lookup","description":"query","parameters":{},"codemode":true\#(hint)}"#
+            let definition = try JSONDecoder().decode(RPCHostTool.self, from: Data(wire.utf8))
+            #expect(HostTool(definition, bridge: bridge).isMutating == !hint.hasSuffix("true"))
+            #expect(HostTool(definition, bridge: bridge).needsBarrier == !hint.hasSuffix("true"))
+            #expect(try JSONDecoder().decode(RPCHostTool.self, from: JSONEncoder().encode(definition)) == definition)
+        }
+    }
+
     @Test func anAnswerWithPicturesReachesTheModelWithThem() async throws {
         let wire = Wire()
         let bridge = HostToolBridge { wire.add($0) }

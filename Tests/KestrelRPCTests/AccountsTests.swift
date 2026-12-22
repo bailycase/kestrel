@@ -345,6 +345,33 @@ struct AccountsTests {
     }
 
     @Suite("Host keys and model lists", .serialized) struct HostKeys {
+        @Test func goChecksUsageButNeverSendsTheKeyToThePublicList() async throws {
+            let session = fixtureSession { request in
+                #expect(request.url?.host == "opencode.ai")
+                switch request.url?.path {
+                case "/inference/go/v1/usage":
+                    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture")
+                    return (200, Data(#"{"usage":{"rolling":{}}}"#.utf8))
+                case "/inference/go/v1/models":
+                    #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+                    return (200, Data(#"{"data":[{"id":"go-chat","type":"chat"},{"id":"embed","type":"embedding"}]}"#.utf8))
+                default: return (404, Data())
+                }
+            }
+            defer { session.invalidateAndCancel() }
+            try await KestrelAccounts.validateKey("fixture", provider: "opencode-go", session: session)
+            let keys = ["opencode-go": "fixture"]
+            let models = await KestrelServer.keyedModels(apiKeys: keys, session: session)
+            #expect(models.compactMap { $0["id"] as? String } == ["go-chat"])
+            let launch = Launch.parse(["--provider","opencode-go","--model","go-chat"], apiKeys: keys)
+            #expect(launch.apiKey == "fixture")
+            let refused = fixtureSession { _ in (401, Data()) }
+            defer { refused.invalidateAndCancel() }
+            await #expect(throws: KestrelAccountError.self) {
+                try await KestrelAccounts.validateKey("fixture", provider: "opencode-go", session: refused)
+            }
+        }
+
         @Test func aHostKeyServesOnlyItsProvidersFixedEndpoint() {
             let keys = ["kimi": "kimi-key", "deepseek": "deepseek-key", "anthropic": "anthropic-key", "openai-api": "openai-key"]
             let kimi = Launch.parse(["--provider", "kimi", "--model", "m"], apiKeys: keys)

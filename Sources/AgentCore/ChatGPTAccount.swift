@@ -53,17 +53,17 @@ package struct ChatGPTAccount: Sendable {
     private static let keysURL = URL(string: issuer + "/.well-known/jwks.json")!
     private static let revokeURL = URL(string: issuer + "/api/accounts/oauth/revoke")!
     private let store: ChatGPTAccountStore
-    private let session: URLSession
+    private let customSession: URLSession?
+    private var session: URLSession { customSession ?? ChatGPTHTTP.session }
 
     package init() {
-        let directory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Kestrel/OpenAI", isDirectory: true)
-        self.init(directory: directory, session: ChatGPTHTTP.session)
+        let directory = CredentialProfile.current.root.appendingPathComponent("OpenAI", isDirectory: true)
+        self.init(directory: directory, session: nil)
     }
 
-    package init(directory: URL, session: URLSession) {
+    package init(directory: URL, session: URLSession?) {
         store = ChatGPTAccountStore(directory: directory)
-        self.session = session
+        self.customSession = session
     }
 
     struct Registration: Codable, Equatable, Sendable {

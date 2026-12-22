@@ -6,11 +6,30 @@ package struct ProviderRoute {
     package let endpoint: URL
     package let key: String
 
+    package static let goRoot = "https://opencode.ai/inference/go"
+    package static let goBase = goRoot + "/openai/v1"
+
     #if os(macOS)
+    package func validateKey(session: URLSession) async throws {
+        if id == "opencode-go" {
+            // /models is public. Check access without consuming inference allowance.
+            var request = URLRequest(url: URL(string: ProviderRoute.goRoot + "/v1/usage")!, timeoutInterval: 15)
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.setValue("Kestrel/1", forHTTPHeaderField: "User-Agent")
+            let (data, status) = try await ChatGPTHTTP.data(request, session: session, maxBytes: 256 * 1024)
+            guard status == 200, let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  body["usage"] is [String: Any] else {
+                throw ProviderRoute.Invalid("Usage HTTP \(status)", status: status)
+            }
+        } else {
+            _ = try await availableIDs(session: session)
+        }
+    }
+
     package func availableIDs(session: URLSession = ChatGPTHTTP.session) async throws -> [String] {
-        guard !key.isEmpty, id != "gemini" else { throw Invalid("Expected an API-key endpoint") }
+        guard (!key.isEmpty || id == "opencode-go"), id != "gemini" else { throw Invalid("Expected an API-key endpoint") }
         struct Page: Decodable {
-            struct Model: Decodable { let id: String }
+            struct Model: Decodable { let id: String; let type: String? }
             let data: [Model]
         }
         struct ClaudeCursor: Decodable {
@@ -24,7 +43,11 @@ package struct ProviderRoute {
         var remaining = 8 * 1024 * 1024
         for _ in 0..<10 {
             var request = URLRequest(url: endpoint.appendingPathComponent("models"), timeoutInterval: 15)
-            if id == "anthropic" {
+            if id == "opencode-go" {
+                // This public catalog is separate from both inference and credential verification.
+                request.url = URL(string: Self.goRoot + "/v1/models")
+                request.setValue("Kestrel/1", forHTTPHeaderField: "User-Agent")
+            } else if id == "anthropic" {
                 request.setValue(key, forHTTPHeaderField: "x-api-key")
                 request.setValue(AnthropicHTTP.apiVersion, forHTTPHeaderField: "anthropic-version")
                 request.url?.append(queryItems: [URLQueryItem(name: "limit", value: "100")])
@@ -37,7 +60,7 @@ package struct ProviderRoute {
             guard status == 200 else { throw Invalid("Catalog HTTP \(status)", status: status) }
             remaining -= data.count
             let page = try JSONDecoder().decode(Page.self, from: data)
-            for model in page.data where !model.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            for model in page.data where (id != "opencode-go" || model.type == "chat") && !model.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                 model.id.rangeOfCharacter(from: .controlCharacters) == nil && seen.insert(model.id).inserted {
                 ids.append(model.id)
             }
@@ -55,6 +78,7 @@ package struct ProviderRoute {
 
     /// The only destinations that may receive a key a host supplies in memory.
     package static let trustedEndpoints = [
+        "opencode-go": goBase,
         "anthropic": "https://api.anthropic.com/v1", "deepseek": "https://api.deepseek.com",
         "kimi": "https://api.moonshot.ai/v1", "openai-api": "https://api.openai.com/v1",
     ]
@@ -81,6 +105,14 @@ package struct ProviderRoute {
     }
 
     package init(name: String?, base: String?, key: String?, environment: [String: String]) throws {
+        if name == "opencode-go" {
+            guard base == nil else { throw Invalid("OpenCode Go uses a fixed endpoint") }
+            id = "opencode-go"
+            endpoint = URL(string: Self.goBase)!
+            self.key = key ?? environment["OPENCODE_API_KEY"] ?? ""
+            guard self.key.isEmpty || Self.isUsableKey(self.key) else { throw Invalid("Invalid OpenCode Go API key") }
+            return
+        }
         if name == "anthropic" {
             guard base == nil else { throw Invalid("Anthropic uses a fixed endpoint") }
             id = "anthropic"

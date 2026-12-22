@@ -57,6 +57,7 @@ func runTUI(options: Options) async -> Int32 {
         if !skills.isEmpty { tools.append(SkillTool(skills: skills)) }
         var compatible = OpenAIProvider(baseURL: options.baseURL, apiKey: options.apiKey, providerID: options.providerID)
         compatible.streamsProgress = false
+        if options.providerID == "opencode-go" { compatible.promptCacheKey = id }
         let provider: any ChatProvider
         if options.useChatGPT {
             provider = OpenAIResponsesProvider(fast: options.speed == "fast")

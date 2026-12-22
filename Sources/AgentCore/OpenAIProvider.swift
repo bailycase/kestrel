@@ -206,7 +206,7 @@ struct StreamAssembler {
 public struct OpenAIProvider: ChatProvider {
     public var baseURL: URL
     public var apiKey: String
-    private let session: URLSession
+    private let session: @Sendable () -> URLSession
     /// Toggle intermediate reasoning and tool events, not text or the finished turn.
     package var streamsProgress = true
 
@@ -231,7 +231,9 @@ public struct OpenAIProvider: ChatProvider {
     }()
 
     public init(baseURL: URL = URL(string: "https://api.deepseek.com")!, apiKey: String) {
-        self.init(baseURL: baseURL, apiKey: apiKey, session: Self.streamingSession)
+        self.baseURL = baseURL
+        self.apiKey = apiKey
+        self.session = { Self.streamingSession }
     }
 
     public init(
@@ -241,7 +243,7 @@ public struct OpenAIProvider: ChatProvider {
     ) {
         self.baseURL = baseURL
         self.apiKey = apiKey
-        self.session = session
+        self.session = { session }
     }
 
     var googleToken: (@Sendable (String?) async throws -> String)?
@@ -254,7 +256,9 @@ public struct OpenAIProvider: ChatProvider {
 
     package init(baseURL: URL, apiKey: String, providerID: String?) {
         #if os(macOS)
-        self.init(baseURL: baseURL, apiKey: apiKey, session: ChatGPTHTTP.session)
+        self.baseURL = baseURL
+        self.apiKey = apiKey
+        self.session = { ChatGPTHTTP.session }
         #else
         self.init(baseURL: baseURL, apiKey: apiKey)
         #endif
@@ -328,6 +332,7 @@ public struct OpenAIProvider: ChatProvider {
                     }
                     let (bytes, response): (URLSession.AsyncBytes, URLResponse)
                     do {
+                        let session = self.session()
                         let first = try await session.bytes(for: urlRequest)
                         if let googleToken, let firstToken, (first.1 as? HTTPURLResponse)?.statusCode == 401 {
                             first.0.task.cancel()
@@ -458,6 +463,13 @@ public struct OpenAIProvider: ChatProvider {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if baseURL.absoluteString == ProviderRoute.goBase {
+            guard let conversation = PromptCacheRetention.headerValue(promptCacheKey), !conversation.isEmpty else {
+                throw ProviderRoute.Invalid("OpenCode Go needs a valid conversation ID")
+            }
+            urlRequest.setValue("Kestrel/1", forHTTPHeaderField: "User-Agent")
+            urlRequest.setValue(conversation, forHTTPHeaderField: "x-opencode-session")
+        }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]

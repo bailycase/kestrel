@@ -266,6 +266,7 @@ public final class AgentThread: @unchecked Sendable {
     /// What is asked before each tool call of the runs that start after this; nil asks nothing.
     public func setToolGate(_ gate: ToolGate?) {
         lock.lock()
+        if toolGate?.allowsScriptShell != gate?.allowsScriptShell { appendOnlyProvider = nil }
         toolGate = gate
         lock.unlock()
     }
