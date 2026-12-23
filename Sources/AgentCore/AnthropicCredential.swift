@@ -120,14 +120,8 @@ package struct AnthropicCredentialHelper: Sendable {
     /// The helper named by `KESTREL_ANTHROPIC_HELPER`, else the one at the default path. Nil unless it is
     /// a regular executable file that this user owns and nobody else can write.
     package static func installed(environment: [String: String] = ProcessInfo.processInfo.environment) -> AnthropicCredentialHelper? {
-        let path: String
-        if Bundle.main.bundleURL.pathExtension == "app" {
-            // An embedded engine must not run the CLI's helper or inherit its override.
-            path = CredentialProfile.current.root.appendingPathComponent("Helpers/anthropic").path
-        } else {
-            path = environment[environmentKey].flatMap { $0.isEmpty ? nil : $0 }
-                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(defaultPath).path
-        }
+        let path = environment[environmentKey].flatMap { $0.isEmpty ? nil : $0 }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(defaultPath).path
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         var info = stat()
         guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
