@@ -91,7 +91,7 @@ struct AnthropicCredentialTests {
             #expect(tools.first?["name"] == .string("echo"))
             #expect(tools.first?["input_schema"]?["type"] == .string("object"))
             return .events([
-                #"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}}"#,
+                #"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":1,"ephemeral_5m_input_tokens":1}}}}"#,
                 #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
                 #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}"#,
                 #"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}"#,
@@ -123,7 +123,7 @@ struct AnthropicCredentialTests {
         #expect(turn.text == "Hello" && turn.reasoning == "plan")
         #expect(turn.finishReason == .toolCalls)
         #expect(turn.toolCalls == [ToolCall(id: "tool-1", name: "echo", arguments: #"{"text":"hi"}"#)])
-        #expect(usage == Usage(inputTokens: 16, outputTokens: 8, cacheHitTokens: 4))
+        #expect(usage == Usage(inputTokens: 16, outputTokens: 8, cacheHitTokens: 4, cacheWriteTokens: 2, longCacheWriteTokens: 1))
         #expect(turn.anthropicOutput?.contains { $0["type"] == .string("thinking") && $0["signature"] == .string("sig-1") } == true)
         #expect(events.contains { if case .reasoningDelta("plan") = $0 { true } else { false } })
 

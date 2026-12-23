@@ -17,6 +17,18 @@ struct TranscriptTests {
         return try #require((reply["data"] as? [String: Any])?["messages"] as? [[String: Any]])
     }
 
+    @Test func cacheWritesAreReportedApartFromInput() throws {
+        let usage = Transcript.usage(Usage(inputTokens: 1_000, outputTokens: 5, cacheHitTokens: 600, cacheWriteTokens: 300, longCacheWriteTokens: 200),
+                                     cost: nil)
+        #expect(usage["input"] as? Int == 100 && usage["cacheRead"] as? Int == 600)
+        #expect(usage["cacheWrite"] as? Int == 300 && usage["cacheWrite1h"] as? Int == 200)
+        #expect(usage["totalTokens"] as? Int == 1_005)
+
+        // Usage saved before the writes were kept apart.
+        let old = try JSONDecoder().decode(Usage.self, from: Data(#"{"inputTokens":9,"outputTokens":1,"cacheHitTokens":4}"#.utf8))
+        #expect(old == Usage(inputTokens: 9, outputTokens: 1, cacheHitTokens: 4))
+    }
+
     @Test func timesAreUniqueAndIncreaseEvenWithinOneMillisecond() {
         let transcript = Transcript(session: nil, provider: "local", model: "m")
         let stamps = (0..<200).map { _ in transcript.stamp() }

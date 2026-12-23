@@ -294,6 +294,7 @@ struct AnthropicStream {
     private var inputTokens = 0
     private var cacheReadTokens = 0
     private var cacheCreationTokens = 0
+    private var longCacheCreationTokens = 0
     private var outputTokens = 0
     private var hasUsage = false
     private var toolCount = 0
@@ -446,6 +447,7 @@ struct AnthropicStream {
         if let value = usage["input_tokens"]?.intValue, value >= 0 { inputTokens = value; hasUsage = true }
         if let value = usage["cache_read_input_tokens"]?.intValue, value >= 0 { cacheReadTokens = value; hasUsage = true }
         if let value = usage["cache_creation_input_tokens"]?.intValue, value >= 0 { cacheCreationTokens = value; hasUsage = true }
+        if let value = usage["cache_creation"]?["ephemeral_1h_input_tokens"]?.intValue, value >= 0 { longCacheCreationTokens = value }
         if let value = usage["output_tokens"]?.intValue, value >= 0 { outputTokens = value; hasUsage = true }
     }
 
@@ -522,7 +524,9 @@ struct AnthropicStream {
                                  toolCalls: calls, finishReason: finishReason ?? .stop)
         if !outputBlocks.isEmpty { turn.anthropicOutput = outputBlocks }
         let usage = hasUsage ? Usage(inputTokens: inputTokens + cacheReadTokens + cacheCreationTokens,
-                                     outputTokens: outputTokens, cacheHitTokens: cacheReadTokens) : nil
+                                     outputTokens: outputTokens, cacheHitTokens: cacheReadTokens,
+                                     cacheWriteTokens: cacheCreationTokens,
+                                     longCacheWriteTokens: min(longCacheCreationTokens, cacheCreationTokens)) : nil
         completed = true
         events.append(.done(turn: turn, usage: usage))
         return events

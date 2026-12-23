@@ -812,9 +812,7 @@ public final class AgentThread: @unchecked Sendable {
         lock.lock()
         history.append(contentsOf: messages)
         if let turnUsage {
-            self.usage.inputTokens += turnUsage.inputTokens
-            self.usage.outputTokens += turnUsage.outputTokens
-            self.usage.cacheHitTokens += turnUsage.cacheHitTokens
+            self.usage += turnUsage
             contextTokens = turnUsage.inputTokens
         }
         lock.unlock()
