@@ -121,11 +121,36 @@ public struct Usage: Sendable, Equatable, Codable {
     public var outputTokens: Int
     /// The part of `inputTokens` served from the provider's prompt cache.
     public var cacheHitTokens: Int
+    /// The part of `inputTokens` written to the provider's prompt cache, which some providers charge more for.
+    public var cacheWriteTokens: Int
+    /// The part of `cacheWriteTokens` kept for an hour, which costs more again.
+    public var longCacheWriteTokens: Int
 
-    public init(inputTokens: Int = 0, outputTokens: Int = 0, cacheHitTokens: Int = 0) {
+    public init(inputTokens: Int = 0, outputTokens: Int = 0, cacheHitTokens: Int = 0, cacheWriteTokens: Int = 0,
+                longCacheWriteTokens: Int = 0) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.cacheHitTokens = cacheHitTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.longCacheWriteTokens = longCacheWriteTokens
+    }
+
+    /// Usage saved before cache writes were kept apart has none.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        inputTokens = try container.decode(Int.self, forKey: .inputTokens)
+        outputTokens = try container.decode(Int.self, forKey: .outputTokens)
+        cacheHitTokens = try container.decode(Int.self, forKey: .cacheHitTokens)
+        cacheWriteTokens = try container.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0
+        longCacheWriteTokens = try container.decodeIfPresent(Int.self, forKey: .longCacheWriteTokens) ?? 0
+    }
+
+    public static func += (total: inout Usage, usage: Usage) {
+        total.inputTokens += usage.inputTokens
+        total.outputTokens += usage.outputTokens
+        total.cacheHitTokens += usage.cacheHitTokens
+        total.cacheWriteTokens += usage.cacheWriteTokens
+        total.longCacheWriteTokens += usage.longCacheWriteTokens
     }
 
     public var totalTokens: Int { inputTokens + outputTokens }

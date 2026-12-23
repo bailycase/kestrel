@@ -192,7 +192,8 @@ final class Transcript: @unchecked Sendable {
     }
 
     static func usage(_ usage: Usage, cost: Double?) -> [String: Any] {
-        ["input": usage.cacheMissTokens, "output": usage.outputTokens, "cacheRead": usage.cacheHitTokens, "cacheWrite": 0,
+        ["input": max(usage.cacheMissTokens - usage.cacheWriteTokens, 0), "output": usage.outputTokens, "cacheRead": usage.cacheHitTokens,
+         "cacheWrite": usage.cacheWriteTokens, "cacheWrite1h": usage.longCacheWriteTokens,
          "totalTokens": usage.totalTokens,
          "cost": ["input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": cost ?? 0]]
     }

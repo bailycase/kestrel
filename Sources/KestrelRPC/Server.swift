@@ -985,7 +985,7 @@ struct Server {
             "input": .number(Double(usage.inputTokens)),
             "output": .number(Double(usage.outputTokens)),
             "cacheRead": .number(Double(usage.cacheHitTokens)),
-            "cacheWrite": .number(0),
+            "cacheWrite": .number(Double(usage.cacheWriteTokens)),
             "totalTokens": .number(Double(usage.totalTokens)),
         ])
     }
@@ -1032,7 +1032,7 @@ struct Server {
                 "input": snapshot.usage.inputTokens,
                 "output": snapshot.usage.outputTokens,
                 "cacheRead": snapshot.usage.cacheHitTokens,
-                "cacheWrite": 0,
+                "cacheWrite": snapshot.usage.cacheWriteTokens,
                 "total": snapshot.usage.totalTokens,
             ],
             "cost": Pricing.cost(for: snapshot.usage, model: snapshot.model) ?? 0,
