@@ -144,12 +144,21 @@ final class HostToolBridge: @unchecked Sendable {
     }
 }
 
-struct HostTool: Tool {
+struct HostTool: ToolBatchBarrier {
+    var needsBarrier: Bool { isMutating }
     let name: String
     let description: String
     let parameters: JSONValue
     let bridge: HostToolBridge
-    let isMutating = true
+    let isMutating: Bool
+
+    init(_ definition: RPCHostTool, bridge: HostToolBridge) {
+        name = definition.name
+        description = definition.description
+        parameters = definition.parameters
+        self.bridge = bridge
+        isMutating = definition.parallelRead != true
+    }
 
     func call(arguments: JSONValue) async throws -> ToolOutput {
         await bridge.request(tool: name, arguments: arguments)

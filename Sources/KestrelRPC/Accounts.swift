@@ -30,6 +30,28 @@ public struct KestrelAccountError: Error, LocalizedError, CustomStringConvertibl
 /// Sign-in for the accounts Kestrel can use, for a host's settings screen. Credentials stay in Kestrel's own
 /// private stores; nothing here prints, logs, or returns a token. Every call can be cancelled by cancelling its task.
 public enum KestrelAccounts {
+    public static func savedProviders() throws -> Set<String> { try CredentialProfile.current.configured() }
+    public static func savedKey(_ id: String) -> String? { CredentialProfile.current.key(id) }
+    public static func storeValidatedKey(_ key: String, provider: String) throws {
+        try CredentialProfile.current.save(key, for: provider)
+    }
+    public static func removeKey(_ id: String) throws { try CredentialProfile.current.remove(id) }
+
+    /// Return only keys needed for this invocation. The RPC stream cannot request other keys.
+    public static func launchKeys(arguments: [String], read: (String) -> String? = savedKey) -> [String: String] {
+        let providers: [String]
+        if arguments == ["--list-models"] {
+            providers = Array(ProviderRoute.trustedEndpoints.keys)
+        } else if let i = arguments.firstIndex(of: "--provider"), i + 1 < arguments.count,
+                  !arguments.contains("--base-url"), !arguments.contains("--api-key"),
+                  ProviderRoute.trustedEndpoints[arguments[i+1]] != nil {
+            providers = [arguments[i+1]]
+        } else { return [:] }
+        var keys: [String: String] = [:]
+        for id in providers { keys[id] = read(id) }
+        return keys
+    }
+
     // MARK: ChatGPT
 
     /// The signed-in ChatGPT account's email, "ChatGPT" if it has none on file, or nil when plan usage is not authorized.
@@ -79,7 +101,7 @@ public enum KestrelAccounts {
 
     // MARK: API keys
 
-    /// Checks `key` against the provider's live model catalog (`anthropic`, `openai-api`, `kimi` or `deepseek`).
+    /// Checks `key` against an authenticated provider endpoint.
     /// Returns when the provider accepts it. The key is sent only to that provider's fixed endpoint, is never
     /// stored, and appears in no error.
     public static func validateKey(_ key: String, provider: String) async throws {
@@ -139,7 +161,7 @@ public enum KestrelAccounts {
         }
         do {
             let route = try ProviderRoute(name: provider, base: nil, key: key, environment: [:])
-            _ = try await route.availableIDs(session: session)
+            try await route.validateKey(session: session)
         } catch { throw describe(error) }
     }
 

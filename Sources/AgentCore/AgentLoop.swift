@@ -1,5 +1,11 @@
 import Foundation
 
+/// The request may already be running remotely. Even before the first delta,
+/// retrying it as a transient transport error could duplicate an inference.
+struct UncertainDelivery: Error, CustomStringConvertible {
+    let description: String
+}
+
 public struct AgentConfig: Sendable {
     public var model: String
     public var systemPrompt: String
@@ -379,6 +385,13 @@ public enum AgentLoop {
             return true
         }
 
+        // A hidden shell, a restricted child or a host that did not opt in cannot
+        // gain command access through a script. Never mutate the registered tools.
+        let tools: [any Tool] = {
+            guard config.toolGate?.allowsScriptShell == true,
+                  let shell = tools.first(where: { $0.name == "shell" }) else { return tools }
+            return tools.map { ($0 as? any GatedScriptTool)?.includingShell(shell) ?? $0 }
+        }()
         let definitions = tools.map(\.definition)
         let scopedProvider = provider as? any RunScopedChatProvider
         var runProvider = initialRunProvider ?? scopedProvider?.forAppendOnlyRun() ?? provider
@@ -487,6 +500,7 @@ public enum AgentLoop {
                     }
                 } catch {
                     failure = Task.isCancelled ? .cancelled : RunFailure(error)
+                    if error is UncertainDelivery { emittedProgress = true }
                 }
                 stats.providerDuration += clock.now - requestStart
                 config.tracePhase?(.settling)
@@ -655,7 +669,7 @@ public enum AgentLoop {
                 // Resolve keys after earlier phases finish: a command can create
                 // or change a symlink.
                 var start = 0
-                for index in calls.indices where outputs[index] == nil && batchTools[index] is any ToolBatchBarrier {
+                for index in calls.indices where outputs[index] == nil && (batchTools[index] as? any ToolBatchBarrier)?.needsBarrier == true {
                     appendPhase(start..<index)
                     start = index + 1
                     phases.append(index..<start)
@@ -698,12 +712,29 @@ public enum AgentLoop {
                     }
                 }
                 let parallelLanes = byKey.count
+                var skip: String?
+                if phase.count == 1, let index = phase.first,
+                   resolved[index]?.tool is any GuardedCheckTool,
+                   let args = try? dispatched[index].parsedArguments(), let guardValue = args["after_success"] {
+                    if guardValue.boolValue == nil {
+                        skip = "after_success must be a boolean"
+                    } else if guardValue.boolValue == true {
+                        if index == 0 { skip = "no preceding tool in this response" }
+                        else if outputs[..<index].contains(where: { $0?.isError != false }) {
+                            skip = "a preceding tool failed or was denied"
+                        }
+                    }
+                }
+                let skipReason = skip
                 @Sendable func runCall(_ scheduled: ScheduledCall) async -> Completion {
                     let (index, arguments) = scheduled
                     let call = calls[index]
                     let result: (ToolOutput, RunStats.ToolOutcome.Status)
                     let duration: Duration?
-                    if Task.isCancelled || shouldStop() {
+                    if let skipReason {
+                        duration = nil
+                        result = (.error("Check not executed: \(skipReason)."), .skipped)
+                    } else if Task.isCancelled || shouldStop() {
                         result = (.error("Error: the run was stopped; the call was not executed."), .skipped)
                         duration = nil
                     } else {

@@ -1,11 +1,19 @@
 #if os(macOS)
 import Foundation
 
-/// Stateless Responses transport for the documented ChatGPT plan route.
+/// Full-history Responses transport for the documented ChatGPT plan route.
 /// Kestrel owns the conversation, the call results, and the local tools.
-package struct OpenAIResponsesProvider: ChatProvider {
+package struct OpenAIResponsesProvider: RunScopedChatProvider {
+    private var history: EncodedInput?
+
+    func forAppendOnlyRun(reusing previous: (any ChatProvider)?) -> any ChatProvider {
+        var scoped = self
+        scoped.history = (previous as? Self)?.history ?? EncodedInput()
+        return scoped
+    }
     private let accessToken: @Sendable () async throws -> String
-    private let session: URLSession
+    private let session: URLSession?
+    private let webSocket: ResponsesWebSocket?
     private static let endpoint = URL(string: "https://api.openai.com/v1/responses")!
     static let toolNamespace = "workspace"
 
@@ -22,8 +30,9 @@ package struct OpenAIResponsesProvider: ChatProvider {
     /// `conversation` is the session ID. Without one, this provider's requests share a fresh key.
     package init(account: ChatGPTAccount, speed: ServiceTierSetting, conversation: String? = nil,
                  retention: PromptCacheRetention = .configured) {
-        self.init(accessToken: { try await account.accessToken() }, session: ChatGPTHTTP.session, speed: speed,
-                  conversation: conversation ?? UUID().uuidString.lowercased(), retention: retention)
+        self.init(accessToken: { try await account.accessToken() }, session: nil, speed: speed,
+                  conversation: conversation ?? UUID().uuidString.lowercased(), retention: retention,
+                  webSocket: ResponsesWebSocket())
     }
 
     init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, fast: Bool = false,
@@ -32,8 +41,10 @@ package struct OpenAIResponsesProvider: ChatProvider {
                   conversation: conversation)
     }
 
-    init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession, speed: ServiceTierSetting,
-         conversation: String? = nil, retention: PromptCacheRetention = .short) {
+    init(accessToken: @escaping @Sendable () async throws -> String, session: URLSession?, speed: ServiceTierSetting,
+         conversation: String? = nil, retention: PromptCacheRetention = .short,
+         webSocket: ResponsesWebSocket? = nil) {
+        self.webSocket = webSocket
         self.speed = speed
         self.accessToken = accessToken
         self.session = session
@@ -41,15 +52,14 @@ package struct OpenAIResponsesProvider: ChatProvider {
         promptCacheKey = retention == .none ? nil : PromptCacheRetention.key(conversation)
     }
 
-    func requestBody(_ request: ChatRequest) throws -> Data {
+    private static func input(_ messages: ArraySlice<Message>, system: String?, scriptCalls: inout Set<String>) -> [JSONValue] {
         var items: [JSONValue] = []
         // A leading developer item, not `instructions`: the server places instructions after the
         // input, so they would end the cached prefix instead of starting it. Pi does the same.
-        if let system = request.systemPrompt, !system.isEmpty {
+        if let system, !system.isEmpty {
             items.append(["role": .string("developer"), "content": .string(system)])
         }
-        var scriptCalls = Set<String>()
-        for message in request.messages {
+        for message in messages {
             switch message {
             case .user(let text):
                 items.append(["role": .string("user"), "content": .string(text)])
@@ -84,8 +94,14 @@ package struct OpenAIResponsesProvider: ChatProvider {
                 items.append(["type": .string(type), "call_id": .string(result.callID), "output": output])
             }
         }
-        var body: [String: JSONValue] = ["model": .string(request.model), "input": .array(items),
-                                         "store": .bool(false), "stream": .bool(true)]
+        return items
+    }
+
+    func requestBody(_ request: ChatRequest, socket: Bool = false) throws -> Data {
+        var body: [String: JSONValue] = ["model": .string(request.model), "input": .array([]),
+                                         "store": .bool(false)]
+        if socket { body["type"] = .string("response.create") }
+        else { body["stream"] = .bool(true) }
         if let tier = speed.wireValue { body["service_tier"] = .string(tier) }
         if let promptCacheKey { body["prompt_cache_key"] = .string(promptCacheKey) }
         if !request.tools.isEmpty {
@@ -112,18 +128,76 @@ package struct OpenAIResponsesProvider: ChatProvider {
         // Sorted keys keep every turn's prefix, tool schemas included, byte-identical across processes.
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        if let history {
+            return try history.encode(request, envelope: body, encoder: encoder)
+        }
+        var pending = Set<String>()
+        body["input"] = .array(Self.input(request.messages[...], system: request.systemPrompt, scriptCalls: &pending))
         return try encoder.encode(JSONValue.object(body))
+    }
+
+    // One AgentLoop append-only stretch, never shared by independent conversations.
+    // The model still gets the entire input. No server-side storage or response IDs.
+    private final class EncodedInput: @unchecked Sendable {
+        private struct Prefix {
+            let body: Data
+            let end: Int
+            let count: Int
+            let system: String
+            let pending: Set<String>
+        }
+        private let lock = NSLock()
+        private var prefix: Prefix?
+
+        func encode(_ request: ChatRequest, envelope: [String: JSONValue], encoder: JSONEncoder) throws -> Data {
+            try lock.withLock {
+                let system = request.systemPrompt ?? ""
+                let count = request.messages.count
+                let opening = Data(#"{"input":["#.utf8)
+                // Encode the empty envelope instead of searching for delimiters in untrusted text.
+                // This also picks up tier changes and newly registered tools on every request.
+                let empty = try encoder.encode(JSONValue.object(envelope))
+                let tail = empty.dropFirst(opening.count)
+                let compatible = empty.starts(with: opening) && tail.first == 93
+                if let old = prefix, compatible, count >= old.count, system.utf8.elementsEqual(old.system.utf8) {
+                    if count == old.count, old.body[old.end...] == tail { return old.body }
+                    var pending = old.pending
+                    let items = OpenAIResponsesProvider.input(request.messages.dropFirst(old.count), system: nil, scriptCalls: &pending)
+                    let extra = try encoder.encode(JSONValue.array(items))
+                    var body = Data(capacity: old.end + extra.count + tail.count)
+                    body.append(old.body[..<old.end])
+                    if !items.isEmpty {
+                        if old.end > opening.count { body.append(44) }
+                        body.append(extra.dropFirst().dropLast())
+                    }
+                    let end = body.count
+                    body.append(tail)
+                    prefix = body.count <= 2 << 20 ? Prefix(body: body, end: end, count: count, system: system, pending: pending) : nil
+                    return body
+                }
+                prefix = nil
+                var pending = Set<String>()
+                var full = envelope
+                full["input"] = .array(OpenAIResponsesProvider.input(request.messages[...], system: system, scriptCalls: &pending))
+                let body = try encoder.encode(JSONValue.object(full))
+                if compatible, (4096...(2 << 20)).contains(body.count), count > 0,
+                   body.starts(with: opening), body.suffix(tail.count) == tail {
+                    prefix = Prefix(body: body, end: body.count - tail.count, count: count, system: system, pending: pending)
+                }
+                return body
+            }
+        }
     }
 
     package func stream(_ request: ChatRequest) -> AsyncThrowingStream<ProviderEvent, Error> {
         AsyncThrowingStream { output in
-            let work = Task {
+            @Sendable func perform() async {
                 do {
+                    try Task.checkCancellation()
                     let token = try await accessToken()
                     try Task.checkCancellation()
                     var http = URLRequest(url: Self.endpoint)
                     http.httpMethod = "POST"
-                    http.httpBody = try requestBody(request)
                     http.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                     http.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     http.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -131,7 +205,14 @@ package struct OpenAIResponsesProvider: ChatProvider {
                         http.setValue(conversation, forHTTPHeaderField: "session-id")
                         http.setValue(conversation, forHTTPHeaderField: "x-client-request-id")
                     }
-                    let (bytes, response) = try await session.bytes(for: http)
+                    let scripts = Set(request.tools.filter(\.acceptsRawScript).map(\.name))
+                    if let webSocket, try await webSocket.exchange(http, body: { try requestBody(request, socket: true) }, scripts: scripts, output: output) {
+                        output.finish()
+                        return
+                    }
+                    try Task.checkCancellation()
+                    http.httpBody = try requestBody(request)
+                    let (bytes, response) = try await (session ?? ChatGPTHTTP.session).bytes(for: http)
                     let bodyTask = bytes.task
                     defer { bodyTask.cancel() }
                     guard let status = response as? HTTPURLResponse else { throw ProviderError.stream("no HTTP response") }
@@ -158,7 +239,7 @@ package struct OpenAIResponsesProvider: ChatProvider {
                         throw Self.responseError(error, status: status.statusCode, retryAfter: seconds,
                                                  requestID: status.value(forHTTPHeaderField: "x-request-id"))
                     }
-                    var reader = ResponsesStream(scriptNames: Set(request.tools.filter(\.acceptsRawScript).map(\.name)))
+                    var reader = ResponsesStream(scriptNames: scripts)
                     for try await line in bytes.lines {
                         try Task.checkCancellation()
                         for event in try reader.consume(line) { output.yield(event) }
@@ -176,6 +257,10 @@ package struct OpenAIResponsesProvider: ChatProvider {
                 } catch {
                     output.finish(throwing: error)
                 }
+            }
+            let work = Task {
+                if let webSocket { await webSocket.withTurn(perform) }
+                else { await perform() }
             }
             output.onTermination = { _ in work.cancel() }
         }
@@ -217,21 +302,49 @@ package struct OpenAIResponsesProvider: ChatProvider {
 struct ResponsesStream {
     let scriptNames: Set<String>
     private(set) var completed = false
+    private let decoder = JSONDecoder()
+    private static let deltaMarker = Data(".delta".utf8)
+
+    private static func delta(_ type: String, _ value: String?) -> [ProviderEvent] {
+        guard type == "response.output_text.delta" || type == "response.refusal.delta",
+              let value else { return [] }
+        return [.textDelta(value)]
+    }
 
     mutating func consume(_ line: String) throws -> [ProviderEvent] {
         guard !completed, line.hasPrefix("data:") else { return [] }
-        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if payload == "[DONE]" { return [] }
-        guard let event = try? JSONValue.parse(payload), let type = event["type"]?.stringValue else {
+        // JSON accepts surrounding spaces. For token-sized frames, validate the whole
+        // object without trimming or recursively probing every JSONValue case. Skip
+        // this extra pass for large frames (notably the final output replay). The
+        // substring is only a hint; escaped type names still use the full decoder.
+        let data = Data(line.utf8.dropFirst(5))
+        if data.count <= 4_096, data.range(of: Self.deltaMarker) != nil,
+           let fields = try? JSONSerialization.jsonObject(with: data) as? NSDictionary,
+           let type = fields["type"] as? String, type.hasSuffix(".delta") {
+            return Self.delta(type, fields["delta"] as? String)
+        }
+        let event: [String: JSONValue]
+        do {
+            event = try decoder.decode([String: JSONValue].self, from: data)
+        } catch {
+            // Preserve the original sentinel and non-JSON whitespace handling.
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { return [] }
+            guard let fields = try? decoder.decode([String: JSONValue].self, from: Data(payload.utf8)) else {
+                throw ProviderError.stream("invalid Responses event")
+            }
+            event = fields
+        }
+        guard let type = event["type"]?.stringValue else {
             throw ProviderError.stream("invalid Responses event")
         }
         switch type {
-        case "response.output_text.delta", "response.refusal.delta":
-            return event["delta"]?.stringValue.map { [.textDelta($0)] } ?? []
+        case let type where type.hasSuffix(".delta"):
+            return Self.delta(type, event["delta"]?.stringValue)
         case "response.failed":
             throw OpenAIResponsesProvider.responseError(event["response"]?["error"])
         case "error":
-            throw OpenAIResponsesProvider.responseError(event["error"] ?? event)
+            throw OpenAIResponsesProvider.responseError(event["error"] ?? .object(event))
         case "response.incomplete":
             throw ProviderError.stream("OpenAI returned an incomplete response; no tool calls were executed")
         case "response.completed":

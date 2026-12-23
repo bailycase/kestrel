@@ -29,6 +29,18 @@ final class Output: @unchecked Sendable {
         line(data)
     }
 
+    enum Delta: String {
+        case text = "text_delta", thinking = "thinking_delta", tool = "toolcall_delta"
+
+        // Keep JSON escaping in Foundation, but avoid sorting and bridging two dictionaries per token.
+        func frame(index: Int, value: String) throws -> Data {
+            var data = Data(#"{"assistantMessageEvent":{"contentIndex":\#(index),"delta":"#.utf8)
+            data.append(try JSONEncoder().encode(value))
+            data.append(contentsOf: #","type":"\#(rawValue)"},"type":"message_update"}"#.utf8)
+            return data
+        }
+    }
+
     func event(_ event: RPCEvent) {
         _ = encode(event)
     }
@@ -43,6 +55,11 @@ final class Output: @unchecked Sendable {
 }
 
 struct Server {
+    static func allowsScriptShell(_ raw: [String: Any], child: Bool) -> Bool {
+        !child && raw["tools"] == nil && HostHooks.flag(raw["enabled"]) == true
+            && HostHooks.flag(raw["results"]) == true && HostHooks.flag(raw["scriptShell"]) == true
+    }
+
     let thread: AgentThread
     let transcript: Transcript
     let out: Output
@@ -247,7 +264,10 @@ struct Server {
             let on = (raw["enabled"] as? NSNumber)?.boolValue ?? true
             let names = raw["tools"] as? [String]
             let review = HostHooks.flag(raw["results"]) == true ? hooks.review(names: names.map(Set.init)) : nil
-            thread.setToolGate(ToolGate.chain(launchGate, on ? gate.gate(tools: names, review: review) : nil))
+            var hostGate = on ? gate.gate(tools: names, review: review) : nil
+            // Never infer access from a partial gate or a host that only asked for hooks.
+            hostGate?.allowsScriptShell = Self.allowsScriptShell(raw, child: childTools != nil)
+            thread.setToolGate(ToolGate.chain(launchGate, hostGate))
             respond(id: id, command: "set_tool_gate")
             return
         case "set_settle_gate":
@@ -562,6 +582,18 @@ struct Server {
                 }
                 return
             }
+            if providerID == "opencode-go" {
+                catalogRequests.enter()
+                Task {
+                    defer { catalogRequests.leave() }
+                    let route = try? ProviderRoute(name: providerID, base: nil, key: nil, environment: [:])
+                    var ids = (try? await route?.availableIDs()) ?? []
+                    let current = thread.snapshot().model
+                    if !ids.contains(current) { ids.insert(current, at: 0) }
+                    respond(id: id, command: "get_available_models", data: ["models": ids.map(modelObject)])
+                }
+                return
+            }
             if providerID == "anthropic", useAnthropicHelper, let helper = AnthropicCredentialHelper.installed() {
                 catalogRequests.enter()
                 Task {
@@ -606,14 +638,7 @@ struct Server {
                 respond(id: id, command: "register_tools", success: false, error: "Tool names must not be empty")
                 return
             }
-            let hostTools = tools.map { definition in
-                HostTool(
-                    name: definition.name,
-                    description: definition.description,
-                    parameters: definition.parameters,
-                    bridge: bridge
-                )
-            }
+            let hostTools = tools.map { HostTool($0, bridge: bridge) }
             let approved = zip(tools, hostTools).filter { $0.0.codemode == true }
             let worker = thread.currentTools().compactMap { $0 as? CodemodeTool }.first
             let reserved = ["shell", "codemode", "read", "edit", "write", "search", "read_output", "then", "__proto__"]
@@ -786,7 +811,7 @@ struct Server {
                         update(["type": "text_start", "contentIndex": open!.textIndex!])
                     }
                     open!.text += delta
-                    update(["type": "text_delta", "contentIndex": open!.textIndex!, "delta": delta])
+                    if let data = try? Output.Delta.text.frame(index: open!.textIndex!, value: delta) { out.line(data) }
                 case .reasoningDelta(let delta):
                     openMessage()
                     if open!.thinkingIndex == nil {
@@ -795,13 +820,13 @@ struct Server {
                         update(["type": "thinking_start", "contentIndex": open!.thinkingIndex!])
                     }
                     open!.thinking += delta
-                    update(["type": "thinking_delta", "contentIndex": open!.thinkingIndex!, "delta": delta])
+                    if let data = try? Output.Delta.thinking.frame(index: open!.thinkingIndex!, value: delta) { out.line(data) }
                 case .toolCallStarted(let index, let id, let name):
                     openMessage()
                     update(["type": "toolcall_start", "contentIndex": open!.blocks + index, "id": id, "toolName": name])
                 case .toolCallDelta(let index, let fragment):
                     openMessage()
-                    update(["type": "toolcall_delta", "contentIndex": open!.blocks + index, "delta": fragment])
+                    if let data = try? Output.Delta.tool.frame(index: open!.blocks + index, value: fragment) { out.line(data) }
                 case .toolCallFinished(let index, let call):
                     openMessage()
                     update(["type": "toolcall_end", "contentIndex": open!.blocks + index,
@@ -1262,7 +1287,9 @@ public enum KestrelServer {
         if let route = try? ProviderRoute(name: "deepseek", base: nil, key: nil, environment: environment), !route.key.isEmpty {
             models += ModelCatalog.known.map(deepSeekEntry)
         }
-        models += await keyedModels(apiKeys: apiKeys)
+        var configured = apiKeys
+        if configured["opencode-go"] == nil { configured["opencode-go"] = environment["OPENCODE_API_KEY"] }
+        models += await keyedModels(apiKeys: configured)
         models += await geminiModels(environment: environment)
         models = uniqueModels(models)
         let data = (try? JSONSerialization.data(withJSONObject: ["version": 1, "models": models], options: .sortedKeys)) ?? Data("{}".utf8)
@@ -1278,7 +1305,7 @@ public enum KestrelServer {
     /// Live catalogs of the providers a host holds a key for. One that can't be read is left out, with no detail
     /// kept: an error could echo the request. Providers are asked together and listed in a fixed order.
     static func keyedModels(apiKeys: [String: String], session: URLSession = ChatGPTHTTP.session) async -> [[String: Any]] {
-        let order = ["anthropic", "openai-api", "kimi", "deepseek"]
+        let order = ["anthropic", "openai-api", "kimi", "deepseek", "opencode-go"]
         let lists = await withTaskGroup(of: (Int, [String]).self) { group in
             for (index, id) in order.enumerated() {
                 guard let key = apiKeys[id], ProviderRoute.isUsableKey(key) else { continue }
@@ -1412,7 +1439,7 @@ public enum KestrelServer {
     }
 
     /// `apiKeys` maps a provider ID to a key the host read itself, for example from the Keychain. They stay in this
-    /// process: never in the environment or arguments. A key is used only for `anthropic`, `openai-api`, `kimi` or
+    /// process: never in the environment or arguments. A key is used only for `anthropic`, `openai-api`, `kimi`, `opencode-go` or
     /// `deepseek` at their own fixed endpoints, and a launch's own `--api-key` or `--base-url` keeps priority.
     public static func main(arguments: [String], apiKeys: [String: String] = [:],
                             hostImageDescriber: HostImageDescriber? = nil) async -> Never {

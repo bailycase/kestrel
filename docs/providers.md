@@ -12,7 +12,17 @@ Use `--provider` to select a provider and `--model` to choose a model. Run the e
 | `anthropic` | [Anthropic API key](#use-anthropic-models) |
 | `gemini` | [Google Cloud login](#use-gemini-through-vertex-ai) |
 | `kimi` | `KIMI_API_KEY` at `api.moonshot.ai/v1` |
+| `opencode-go` | `OPENCODE_API_KEY` or a saved OpenCode Go key |
 | Custom | [Chat Completions endpoint](#custom-endpoints) |
+
+## Manage standalone credentials
+
+Use `kestrel auth status`, `kestrel login opencode-go`, and `kestrel logout opencode-go`.
+API key login reads from a terminal without echo, validates before saving in the macOS Keychain,
+and works with the other built-in API key providers too. Explicit environment keys take precedence.
+Go uses the chat catalog (`kestrel models opencode-go`) and sends a stable session ID on each chat request.
+An app embedding Kestrel has its own sign-ins. If it previously used your CLI login,
+sign in again in the app; the original CLI credentials remain in place.
 
 ## Use your ChatGPT plan
 
@@ -30,7 +40,7 @@ Use the same model when resuming a ChatGPT conversation.
 
 Kestrel uses [OpenAI's official open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source)
 and sends requests directly to the Responses API with server-side response
-storage disabled. Kestrel still runs shell and Codemode locally and keeps its
+storage disabled. Kestrel reuses a WebSocket for the thread and can fall back to HTTP before sending a turn. Kestrel still runs shell and Codemode locally and keeps its
 own sessions. Account tokens live in an owner-only file outside the repo, are
 renewed automatically, and aren't passed to tools or written to session logs.
 This version keeps one local ChatGPT account registration. Run

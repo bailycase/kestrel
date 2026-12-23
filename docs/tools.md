@@ -7,6 +7,11 @@ directory. Tools run as the current OS user, without elevating privileges.
 Use only prompts and tools you trust. Both executables reject the old
 `--approve` flag instead of silently ignoring it.
 
+A shell command can set `after_success: true` to run only after all earlier calls in that model turn succeed.
+With a full host gate and explicit `scriptShell` opt-in, writable RPC sessions can call `tools.shell` from Codemode.
+The host still reviews each nested operation. Only opt side-effect-free host reads into `parallelRead`;
+writes and shell commands are ordered barriers.
+
 ## Codemode
 
 On macOS, `kestrel` (including `--tui`) and `harness-rpc` always expose two

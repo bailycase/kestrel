@@ -30,6 +30,8 @@ struct Options {
       kestrel --continue "next"      continue the last session in this directory
       kestrel --tui                  start an interactive terminal chat
       echo "task" | kestrel          read the prompt from stdin
+      kestrel auth status            list configured accounts without showing keys
+      kestrel login|logout <id>      manage API keys in this installation’s Keychain (macOS)
       kestrel login openai           connect an eligible ChatGPT plan (macOS)
       kestrel models openai          list models available to your ChatGPT account
       kestrel logout openai          disconnect your local ChatGPT session
@@ -40,7 +42,7 @@ struct Options {
 
     Options:
 
-      --provider <id>       openai (ChatGPT), openai-api, gemini, anthropic, kimi, deepseek or endpoint label
+      --provider <id>       openai (ChatGPT), openai-api, gemini, anthropic, kimi, deepseek, opencode-go or endpoint label
       --model <id>          model id (default $HARNESS_MODEL or deepseek-flash)
       --base-url <url>      OpenAI-compatible endpoint (default $HARNESS_BASE_URL or https://api.deepseek.com)
       --api-key <key>       explicit API key (prefer a provider-specific environment variable)
@@ -54,7 +56,7 @@ struct Options {
       -h, --help            this text
     """
 
-    static func parse(_ arguments: [String]) throws -> Options {
+    static func parse(_ arguments: [String], savedKey: (String) -> String? = { _ in nil }) throws -> Options {
         var options = Options()
         var index = 0
         var positional: [String] = []
@@ -154,7 +156,10 @@ struct Options {
             options.providerID = route.id
             options.baseURL = route.endpoint
             options.apiKey = route.key
-            if route.id == "anthropic", route.key.isEmpty, !keySpecified {
+            if !keySpecified, base == nil, route.key.isEmpty, ProviderRoute.trustedEndpoints[route.id] == route.endpoint.absoluteString {
+                options.apiKey = savedKey(route.id) ?? ""
+            }
+            if route.id == "anthropic", options.apiKey.isEmpty, !keySpecified {
                 #if os(macOS)
                 options.useAnthropicHelper = true
                 #else

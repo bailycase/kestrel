@@ -15,7 +15,35 @@ import Darwin
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 #if os(macOS)
-if arguments == ["providers", "--json"] {
+let profile = CredentialProfile.current
+if arguments.count == 2, ["login", "logout"].contains(arguments[0]),
+   ProviderRoute.trustedEndpoints[arguments[1]] != nil,
+   arguments[1] != "anthropic" || AnthropicCredentialHelper.installed() == nil || profile.key("anthropic") != nil {
+    let id = arguments[1]
+    do {
+        if arguments[0] == "logout" {
+            try profile.remove(id)
+            print("Removed the saved key for \(id). Environment variables are unchanged.")
+        } else {
+            var buffer = [CChar](repeating: 0, count: 8193)
+            defer { buffer.withUnsafeMutableBytes { _ = memset_s($0.baseAddress!, $0.count, 0, $0.count) } }
+            guard readpassphrase("API key for \(id): ", &buffer, buffer.count, RPP_REQUIRE_TTY) != nil,
+                  let key = String(bytes: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, encoding: .utf8), ProviderRoute.isUsableKey(key) else {
+                log("kestrel: enter a valid API key in an interactive terminal"); exit(2)
+            }
+            let route = try ProviderRoute(name: id, base: nil, key: key, environment: [:])
+            try await route.validateKey(session: ChatGPTHTTP.session)
+            try profile.save(key, for: id)
+            print("Saved \(id) in this installation's Keychain.")
+        }
+        exit(0)
+    } catch {
+        log("kestrel: could not validate or update \(id). Check the key, network and Keychain access.")
+        exit(1)
+    }
+}
+if arguments == ["providers", "--json"] || arguments == ["auth", "status"] || arguments == ["auth", "status", "--json"] {
+    let saved = try? profile.configured()
     let env = ProcessInfo.processInfo.environment
     func localState(_ result: Bool?) -> String {
         guard let result else { return "unavailable" }
@@ -25,21 +53,30 @@ if arguments == ["providers", "--json"] {
     let google = try? GoogleAccount.locallySignedIn()
     let helper = AnthropicCredentialHelper.installed()
     let helperReady = await helper?.ready() ?? false
-    let anthropicKey = !(env["ANTHROPIC_API_KEY"] ?? "").isEmpty
+    let anthropicKey = !(env["ANTHROPIC_API_KEY"] ?? "").isEmpty || saved?.contains("anthropic") == true
     var rows: [[String: Any]] = [
         ["id": "openai", "auth": "chatgpt", "state": localState(plan), "login": ["login", "openai"]],
         ["id": "anthropic", "auth": anthropicKey || helper == nil ? "api-key" : "credential-helper", "keyVariable": "ANTHROPIC_API_KEY",
-         "state": localState(anthropicKey || helperReady), "login": helper == nil ? [] : ["login", "anthropic"]],
+         "state": localState(anthropicKey || helperReady), "login": ["login", "anthropic"]],
         ["id": "gemini", "auth": "google-cloud", "state": localState(google), "login": ["login", "gemini"],
          "projectConfigured": (try? ProviderRoute(name: "gemini", base: nil, key: nil, environment: env)) != nil],
     ]
     for (id, variable) in [("openai-api", "OPENAI_API_KEY"),
-                           ("deepseek", "DEEPSEEK_API_KEY"), ("kimi", "KIMI_API_KEY"), ("compatible", "HARNESS_API_KEY")] {
+                           ("deepseek", "DEEPSEEK_API_KEY"), ("kimi", "KIMI_API_KEY"), ("opencode-go", "OPENCODE_API_KEY"), ("compatible", "HARNESS_API_KEY")] {
         let route = try? ProviderRoute(name: id, base: nil, key: nil, environment: env)
         let configured = route.map { !$0.key.isEmpty } ?? false
-        let effectiveVariable = (env["HARNESS_API_KEY"] ?? "").isEmpty ? variable : "HARNESS_API_KEY"
+        let effectiveVariable = id == "opencode-go" || (env["HARNESS_API_KEY"] ?? "").isEmpty ? variable : "HARNESS_API_KEY"
         rows.append(["id": id, "auth": "api-key", "keyVariable": effectiveVariable,
-                     "state": localState(configured)])
+                     "state": localState(configured || saved?.contains(id) == true)])
+    }
+    for i in rows.indices {
+        guard let id = rows[i]["id"] as? String, ProviderRoute.trustedEndpoints[id] != nil else { continue }
+        rows[i]["login"] = ["login", id]
+        if saved == nil && rows[i]["state"] as? String == "not_configured" { rows[i]["state"] = "unavailable" }
+    }
+    if arguments == ["auth", "status"] {
+        for row in rows { print("\(row["id"]!)\t\(row["state"]!)") }
+        exit(0)
     }
     let data = try JSONSerialization.data(withJSONObject: ["version": 1, "providers": rows], options: .sortedKeys)
     print(String(decoding: data, as: UTF8.self))
@@ -52,7 +89,7 @@ if arguments.count == 3, arguments.first == "models", arguments.last == "--json"
         let ids: [String]
         if id == "openai" {
             ids = try await ChatGPTAccount().models().map(\.slug)
-        } else if id == "anthropic", (env["ANTHROPIC_API_KEY"] ?? "").isEmpty {
+        } else if id == "anthropic", (env["ANTHROPIC_API_KEY"] ?? "").isEmpty, profile.key(id) == nil {
             guard let helper = AnthropicCredentialHelper.installed() else { throw AnthropicError(AnthropicCredentialHelper.missing) }
             ids = try await helper.models().map(\.id)
         } else if id == "gemini" {
@@ -60,7 +97,11 @@ if arguments.count == 3, arguments.first == "models", arguments.last == "--json"
             exit(2)
         } else {
             let route = try ProviderRoute(name: id, base: nil, key: nil, environment: env)
-            ids = try await route.availableIDs()
+            if route.key.isEmpty, route.endpoint.absoluteString == ProviderRoute.trustedEndpoints[id], let saved = profile.key(id) {
+                ids = try await ProviderRoute(name: id, base: nil, key: saved, environment: [:]).availableIDs()
+            } else {
+                ids = try await route.availableIDs()
+            }
         }
         let data = try JSONSerialization.data(withJSONObject: ["version": 1, "provider": id, "models": ids.map { ["id": $0] }])
         print(String(decoding: data, as: UTF8.self))
@@ -158,7 +199,11 @@ if arguments.count == 2, arguments[1] == "openai", ["login", "models", "logout"]
 
 let options: Options
 do {
+    #if os(macOS)
+    options = try Options.parse(arguments, savedKey: profile.key)
+    #else
     options = try Options.parse(arguments)
+    #endif
 } catch {
     FileHandle.standardError.write(Data("kestrel: \(error)\n\n\(Options.usage)\n".utf8))
     exit(2)

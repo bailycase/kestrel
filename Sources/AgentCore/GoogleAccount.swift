@@ -55,7 +55,7 @@ package struct GoogleCloudCLI: Sendable {
 
     package static let standard = GoogleCloudCLI(
         executable: nil,
-        configDirectory: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Kestrel/GoogleCloud", isDirectory: true))
+        configDirectory: CredentialProfile.current.root.appendingPathComponent("GoogleCloud", isDirectory: true))
 
     package init(executable: URL?, configDirectory: URL) {
         self.executable = executable

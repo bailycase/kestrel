@@ -104,16 +104,18 @@ public final class ContextTrim: @unchecked Sendable {
     public func request(_ messages: [Message], window: Int) -> (messages: [Message], moved: Bool) {
         let (from, since, tokens) = lock.withLock { (before, at, used) }
         var moved = false
-        let calls = messages.indices.filter { if case .assistant = messages[$0] { true } else { false } }
-        if window > 0, tokens * 100 >= window * limits.triggerPercent, calls.count - since >= limits.gapCalls,
-           let plan = Self.plan(messages, used: tokens, window: window, limits: limits, from: from), plan > from {
-            lock.withLock {
-                before = plan
-                at = calls.count
-                batches += 1
+        if window > 0, tokens * 100 >= window * limits.triggerPercent {
+            let count = messages.count { if case .assistant = $0 { true } else { false } }
+            if count - since >= limits.gapCalls,
+               let plan = Self.plan(messages, used: tokens, window: window, limits: limits, from: from), plan > from {
+                lock.withLock {
+                    before = plan
+                    at = count
+                    batches += 1
+                }
+                save()
+                moved = true
             }
-            save()
-            moved = true
         }
         return (Self.trim(messages, before: lock.withLock { before }, limits: limits), moved)
     }
@@ -251,20 +253,24 @@ public final class ContextTrim: @unchecked Sendable {
     public static func trim(_ messages: [Message], before: Int, limits: Limits) -> [Message] {
         let clipChars = limits.clipTokens * charsPerToken
         let calls = before > 0 ? calls(messages) : [:]
-        return messages.enumerated().map { index, message in
-            switch message {
+        // Keep the original array storage until a message actually changes.
+        var result = messages
+        for index in messages.indices {
+            switch messages[index] {
             case .assistant(let turn) where index < before:
-                return cleared(turn).map { .assistant($0.0) } ?? message
-            case .tool(let result):
-                if index < before, let (next, _) = cleared(result, call: calls[result.callID], clipTokens: limits.clipTokens) { return .tool(next) }
-                guard result.content.count > clipChars else { return message }
-                var next = result
-                next.content = clip(result.content, limit: clipChars)
-                return .tool(next)
-            default:
-                return message
+                if let (next, _) = cleared(turn) { result[index] = .assistant(next) }
+            case .tool(let tool):
+                if index < before, let (next, _) = cleared(tool, call: calls[tool.callID], clipTokens: limits.clipTokens) {
+                    result[index] = .tool(next)
+                } else if tool.content.utf8.count > clipChars, tool.content.count > clipChars {
+                    var next = tool
+                    next.content = clip(tool.content, limit: clipChars)
+                    result[index] = .tool(next)
+                }
+            default: break
             }
         }
+        return result
     }
 
     /// The boundary of the next batch: the oldest messages whose clearing brings `used` down to the target share of

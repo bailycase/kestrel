@@ -128,6 +128,28 @@ func runOnce(_ prompt: String, options: Options) async -> Int32 {
             }
         }
     }
+    config.tracePhase?(.settling)
+
+    var history: [Message] = []
+    var session: SessionStore?
+    if options.saveSession {
+        do {
+            let found = options.resume ? SessionStore.newest(workingDirectory: workspace.root) : nil
+            let id = found?.deletingPathExtension().lastPathComponent ?? UUID().uuidString.lowercased()
+            let url = try found ?? SessionStore.path(in: SessionStore.standardDirectory, id: id)
+            let store = try SessionStore(url: url, id: id, workingDirectory: workspace.root)
+            if options.providerID == "opencode-go" { compatible.promptCacheKey = id }
+            history = store.initial.context
+            session = store
+            if found != nil { log("resumed \(id) · \(history.count) messages") }
+            else if options.resume { log("no native session to resume in this directory, starting one") }
+            try store.append([.user(prompt)])
+        } catch {
+            log("kestrel: could not open the session (\(error.localizedDescription))")
+            return 1
+        }
+    }
+
     let provider: any ChatProvider
     #if os(macOS)
     if options.useChatGPT {
@@ -140,27 +162,6 @@ func runOnce(_ prompt: String, options: Options) async -> Int32 {
     #else
     provider = compatible
     #endif
-    config.tracePhase?(.settling)
-
-    var history: [Message] = []
-    var session: SessionStore?
-    if options.saveSession {
-        do {
-            let found = options.resume ? SessionStore.newest(workingDirectory: workspace.root) : nil
-            let id = found?.deletingPathExtension().lastPathComponent ?? UUID().uuidString.lowercased()
-            let url = try found ?? SessionStore.path(in: SessionStore.standardDirectory, id: id)
-            let store = try SessionStore(url: url, id: id, workingDirectory: workspace.root)
-            history = store.initial.context
-            session = store
-            if found != nil { log("resumed \(id) · \(history.count) messages") }
-            else if options.resume { log("no native session to resume in this directory, starting one") }
-            try store.append([.user(prompt)])
-        } catch {
-            log("kestrel: could not open the session (\(error.localizedDescription))")
-            return 1
-        }
-    }
-
     var tools = DefaultTools.coding(workspace: workspace, outputStore: toolOutputs)
     if !skills.isEmpty {
         tools.append(SkillTool(skills: skills))
