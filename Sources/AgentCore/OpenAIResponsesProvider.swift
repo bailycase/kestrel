@@ -116,14 +116,15 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
             body["tools"] = [["type": .string("namespace"), "name": .string(Self.toolNamespace),
                                "description": .string("Kestrel's local coding tools"), "tools": .array(functions)]]
         }
-        if let level = request.thinkingLevel {
-            let effort: String
-            switch level {
-            case "off": effort = "none"
-            case "max": effort = "xhigh"
-            default: effort = level
+        // RPC and CLI levels are free-form. Leave unknown values to the provider default.
+        if let level = request.thinkingLevel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            let effort: String? = switch level {
+            case "off": "none"
+            case "max": "xhigh"
+            case "none", "minimal", "low", "medium", "high", "xhigh": level
+            default: nil
             }
-            body["reasoning"] = ["effort": .string(effort)]
+            if let effort { body["reasoning"] = ["effort": .string(effort)] }
         }
         // Sorted keys keep every turn's prefix, tool schemas included, byte-identical across processes.
         let encoder = JSONEncoder()
