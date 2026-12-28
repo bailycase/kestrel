@@ -7,10 +7,10 @@ import Testing
 struct ThinkingLevelTests {
     #if os(macOS)
     @Test(arguments: [false, true])
-    func responsesNormalizesEffortWithImportedToolHistory(socket: Bool) throws {
+    func responsesNormalizesGenericEffortWithImportedToolHistory(socket: Bool) throws {
         let provider = OpenAIResponsesProvider(accessToken: { "unused" }, session: .shared, fast: true)
         let call = ToolCall(id: "gemini_1", name: "read", arguments: "{}")
-        var request = ChatRequest(model: "gpt-6.3-astra", messages: [
+        var request = ChatRequest(model: "fixture-model", messages: [
             .user("Read a file"),
             .assistant(.init(toolCalls: [call], finishReason: .toolCalls)),
             .tool(.init(callID: call.id, name: call.name, content: "ok", isError: false))
@@ -33,6 +33,22 @@ struct ThinkingLevelTests {
             #expect(items[1]["call_id"] == .string(call.id))
             #expect(items[2]["type"] == .string("function_call_output"))
             #expect(items[2]["call_id"] == .string(call.id))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func responsesAstraOmitsUnsupportedEfforts(socket: Bool) throws {
+        let provider = OpenAIResponsesProvider(accessToken: { "unused" }, session: .shared)
+        var request = ChatRequest(model: "gpt-6.3-astra", messages: [.user("hi")])
+        let levels: [(String?, String?)] = [
+            (nil, nil), ("", nil), ("auto", nil), ("off", nil), ("none", nil), ("minimal", nil),
+            ("low", "low"), ("medium", "medium"), ("high", "high"),
+            ("xhigh", "xhigh"), (" MAX ", "max")
+        ]
+        for (level, effort) in levels {
+            request.thinkingLevel = level
+            let body = try JSONValue.parse(provider.requestBody(request, socket: socket))
+            #expect(body["reasoning"] == effort.map { ["effort": JSONValue.string($0)] })
         }
     }
     #endif

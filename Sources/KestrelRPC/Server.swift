@@ -512,7 +512,10 @@ struct Server {
             respond(id: id, command: "get_session_stats", data: statsData())
         case .getAvailableThinkingLevels:
             var levels = ["off"]
-            if providerID == "openai" { levels += ["low", "medium", "high", "max"] }
+            if providerID == "openai" {
+                let metadata = Self.openAIThinkingMetadata(for: thread.snapshot().model)
+                levels = (metadata.supportsOff ? ["off"] : []) + metadata.levels
+            }
             else if providerID == "anthropic" { levels += ["low", "medium", "high", "max"] }
             else if providerID == "deepseek" { levels += ModelCatalog.thinkingLevels(for: thread.snapshot().model) }
             respond(id: id, command: "get_available_thinking_levels", data: ["levels": levels])
@@ -933,22 +936,32 @@ struct Server {
             object["api"] = "anthropic-messages"
             object["reasoning"] = true
             object["thinkingLevels"] = ["low", "medium", "high", "max"]
-            object["thinkingLevelMap"] = levelMap(["low", "medium", "high", "max"])
+            object["thinkingLevelMap"] = Self.levelMap(["low", "medium", "high", "max"])
             object["input"] = ["text", "image"]
         }
         if providerID == "openai" {
             object["api"] = "openai-responses"
             object["reasoning"] = true
-            object["thinkingLevels"] = ["low", "medium", "high", "max"]
-            object["thinkingLevelMap"] = levelMap(["low", "medium", "high", "max"])
+            let metadata = Self.openAIThinkingMetadata(for: id)
+            object["thinkingLevels"] = metadata.levels
+            object["thinkingLevelMap"] = Self.levelMap(metadata.levels, supportsOff: metadata.supportsOff)
             object["input"] = ["text", "image"]
         }
         return object
     }
 
+    static func openAIThinkingMetadata(for model: String) -> (levels: [String], supportsOff: Bool) {
+        #if os(macOS)
+        if let levels = OpenAIResponsesProvider.supportedThinkingLevels(for: model) {
+            return (levels, false)
+        }
+        #endif
+        return (["low", "medium", "high", "max"], true)
+    }
+
     // Explicit null disables levels for clients that assume absent entries are supported.
-    private func levelMap(_ levels: [String]) -> [String: Any] {
-        var map: [String: Any] = ["off": "off"]
+    static func levelMap(_ levels: [String], supportsOff: Bool = true) -> [String: Any] {
+        var map: [String: Any] = ["off": supportsOff ? "off" : NSNull()]
         for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
             if levels.contains(level) { map[level] = level } else { map[level] = NSNull() }
         }
@@ -963,7 +976,7 @@ struct Server {
             "api": "openai-completions",
             "reasoning": info.supportsThinking,
             "input": info.supportsImages ? ["text", "image"] : ["text"],
-            "thinkingLevelMap": levelMap(info.thinkingLevels),
+            "thinkingLevelMap": Self.levelMap(info.thinkingLevels),
             "provider": providerLabel,
             "contextWindow": info.contextWindow,
             "maxTokens": info.maxOutputTokens,

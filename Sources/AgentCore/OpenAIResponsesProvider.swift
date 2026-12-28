@@ -23,6 +23,12 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
     /// reported no cached tokens at all.
     private let promptCacheKey: String?
 
+    /// Astra's published Responses values: https://developers.openai.com/api/docs/models/gpt-6.3-astra.
+    /// Other models keep the generic mapping below.
+    package static func supportedThinkingLevels(for model: String) -> [String]? {
+        model == "gpt-6.3-astra" ? ["low", "medium", "high", "xhigh", "max"] : nil
+    }
+
     package init(account: ChatGPTAccount = ChatGPTAccount(), fast: Bool = false) {
         self.init(account: account, speed: ServiceTierSetting(fast: fast))
     }
@@ -116,13 +122,18 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
             body["tools"] = [["type": .string("namespace"), "name": .string(Self.toolNamespace),
                                "description": .string("Kestrel's local coding tools"), "tools": .array(functions)]]
         }
-        // RPC and CLI levels are free-form. Leave unknown values to the provider default.
+        // RPC and CLI levels are free-form. Leave unknown or model-unsupported values to the provider default.
         if let level = request.thinkingLevel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            let effort: String? = switch level {
-            case "off": "none"
-            case "max": "xhigh"
-            case "none", "minimal", "low", "medium", "high", "xhigh": level
-            default: nil
+            let effort: String?
+            if let supported = Self.supportedThinkingLevels(for: request.model) {
+                effort = supported.contains(level) ? level : nil
+            } else {
+                effort = switch level {
+                case "off": "none"
+                case "max": "xhigh"
+                case "none", "minimal", "low", "medium", "high", "xhigh": level
+                default: nil
+                }
             }
             if let effort { body["reasoning"] = ["effort": .string(effort)] }
         }
@@ -270,6 +281,13 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
     static func responseError(_ error: JSONValue?, status: Int? = nil, retryAfter: Double? = nil,
                               requestID: String? = nil) -> ProviderError {
         let code = error?["code"]?.stringValue ?? ""
+        let invalidRequest = error?["type"]?.stringValue == "invalid_request_error"
+            || ["invalid_request_error", "invalid_value", "unsupported_value", "invalid_type",
+                "missing_required_parameter"].contains(code)
+        let safeParams = ["reasoning.effort", "service_tier", "tools", "input"]
+        let safeParam = invalidRequest ? error?["param"]?.stringValue.flatMap { field in
+            safeParams.contains(field) ? field : nil
+        } : nil
         let trace = requestID.flatMap { id -> String? in
             guard id.hasPrefix("req_"), id.utf8.count <= 80,
                   id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 })
@@ -294,8 +312,9 @@ package struct OpenAIResponsesProvider: RunScopedChatProvider {
             // Do not echo arbitrary response bodies; an upstream may echo supplied data.
             let safe = !code.isEmpty && code.utf8.count <= 80 && code.utf8.allSatisfy { (97...122).contains($0) || $0 == 95 }
                 ? code : "OpenAI Responses request failed"
-            if let status { return ProviderError.http(status: status, body: safe + trace, retryAfter: retryAfter) }
-            return .stream(safe + trace)
+            let field = safeParam.map { " in \($0)" } ?? ""
+            if let status { return ProviderError.http(status: status, body: safe + field + trace, retryAfter: retryAfter) }
+            return .stream(safe + field + trace)
         }
     }
 }
@@ -343,9 +362,11 @@ struct ResponsesStream {
         case let type where type.hasSuffix(".delta"):
             return Self.delta(type, event["delta"]?.stringValue)
         case "response.failed":
-            throw OpenAIResponsesProvider.responseError(event["response"]?["error"])
+            let error = event["response"]?["error"]
+            throw OpenAIResponsesProvider.responseError(error, requestID: Self.requestID(in: event, error: error))
         case "error":
-            throw OpenAIResponsesProvider.responseError(event["error"] ?? .object(event))
+            let error = event["error"] ?? .object(event)
+            throw OpenAIResponsesProvider.responseError(error, requestID: Self.requestID(in: event, error: error))
         case "response.incomplete":
             throw ProviderError.stream("OpenAI returned an incomplete response; no tool calls were executed")
         case "response.completed":
@@ -401,6 +422,11 @@ struct ResponsesStream {
             return [.done(turn: turn, usage: usage)]
         default: return []
         }
+    }
+
+    private static func requestID(in event: [String: JSONValue], error: JSONValue?) -> String? {
+        event["request_id"]?.stringValue ?? event["response"]?["request_id"]?.stringValue
+            ?? error?["request_id"]?.stringValue
     }
 }
 #endif

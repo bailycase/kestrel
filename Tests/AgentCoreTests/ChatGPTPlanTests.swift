@@ -336,6 +336,49 @@ struct ChatGPTPlanTests {
         }
     }
 
+    @Test func invalidRequestErrorsKeepOnlyKnownFieldsAndSafeRequestIDs() {
+        for field in ["reasoning.effort", "service_tier", "tools", "input"] {
+            let error: JSONValue = ["type": .string("invalid_request_error"), "code": .string("invalid_value"),
+                                    "param": .string(field), "message": .string("provider-secret-content")]
+            #expect(OpenAIResponsesProvider.responseError(error, status: 400, requestID: "req_fixture_123")
+                    == .http(status: 400, body: "invalid_value in \(field) (request req_fixture_123)"))
+        }
+
+        let unknown: JSONValue = ["type": .string("invalid_request_error"), "code": .string("invalid_value"),
+                                  "param": .string("tools[0].private_key=sk_fixture_secret"),
+                                  "message": .string("provider-secret-content")]
+        let result = OpenAIResponsesProvider.responseError(unknown, status: 400, requestID: "req_fixture_123")
+        #expect(result == .http(status: 400, body: "invalid_value (request req_fixture_123)"))
+        #expect(!String(describing: result).contains("secret"))
+    }
+
+    @Test func httpInvalidRequestKeepsStatusFieldAndHeaderRequestID() async {
+        let session = fixtureSession { request in
+            #expect(request.url?.absoluteString == "https://api.openai.com/v1/responses")
+            var reply = Reply(status: 400, body: Data(#"{"error":{"type":"invalid_request_error","code":"invalid_value","param":"reasoning.effort","message":"provider-secret-content"}}"#.utf8))
+            reply.requestID = "req_http_123"
+            return reply
+        }
+        defer { session.invalidateAndCancel() }
+        let provider = OpenAIResponsesProvider(accessToken: { "fixture-access" }, session: session)
+        do {
+            for try await _ in provider.stream(.init(model: "gpt-6.3-astra", messages: [.user("fixture")])) { }
+            Issue.record("Expected an invalid request")
+        } catch let error as ProviderError {
+            #expect(error == .http(status: 400, body: "invalid_value in reasoning.effort (request req_http_123)"))
+        } catch {
+            Issue.record("Unexpected error type: \(error)")
+        }
+    }
+
+    @Test func websocketInvalidRequestKeepsSafeFieldAndRequestID() throws {
+        var reader = ResponsesStream(scriptNames: [])
+        let event = #"data:{"type":"response.failed","request_id":"req_ws_123","response":{"error":{"type":"invalid_request_error","code":"invalid_value","param":"service_tier","message":"provider-secret-content"}}}"#
+        #expect(throws: ProviderError.stream("invalid_value in service_tier (request req_ws_123)")) {
+            try reader.consume(event)
+        }
+    }
+
     @Test func incompleteToolStreamCannotExecute() async {
         let session = fixtureSession { _ in
             .events([#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"echo","arguments":"{}"}}"#,
@@ -586,6 +629,7 @@ private struct Reply {
     var status = 200
     var type = "application/json"
     var retryAfter: String?
+    var requestID: String?
     let body: Data
     static func json(_ value: Any) throws -> Reply { .init(body: try JSONSerialization.data(withJSONObject: value)) }
     static func events(_ values: [String]) -> Reply {
@@ -603,6 +647,7 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             let reply = try handler(request)
             var headers = ["Content-Type": reply.type]
             headers["Retry-After"] = reply.retryAfter
+            headers["x-request-id"] = reply.requestID
             let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: reply.body)
