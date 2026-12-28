@@ -5,6 +5,38 @@ import Testing
 /// The thinking level has to reach the provider request, and only levels the
 /// model publishes become a `reasoning_effort`.
 struct ThinkingLevelTests {
+    #if os(macOS)
+    @Test(arguments: [false, true])
+    func responsesNormalizesEffortWithImportedToolHistory(socket: Bool) throws {
+        let provider = OpenAIResponsesProvider(accessToken: { "unused" }, session: .shared, fast: true)
+        let call = ToolCall(id: "gemini_1", name: "read", arguments: "{}")
+        var request = ChatRequest(model: "gpt-6.3-astra", messages: [
+            .user("Read a file"),
+            .assistant(.init(toolCalls: [call], finishReason: .toolCalls)),
+            .tool(.init(callID: call.id, name: call.name, content: "ok", isError: false))
+        ])
+        let levels: [(String?, String?)] = [
+            (nil, nil), ("", nil), ("auto", nil), ("off", "none"),
+            ("none", "none"), ("minimal", "minimal"), ("low", "low"),
+            ("medium", "medium"), ("high", "high"), (" MAX ", "xhigh"), ("xhigh", "xhigh")
+        ]
+        for (level, effort) in levels {
+            request.thinkingLevel = level
+            let body = try JSONValue.parse(provider.requestBody(request, socket: socket))
+            #expect(body["reasoning"] == effort.map { ["effort": JSONValue.string($0)] })
+            #expect(body["service_tier"] == .string("priority"))
+            guard case .array(let items) = body["input"], items.count == 3 else {
+                Issue.record("Expected a user message, call and result")
+                return
+            }
+            #expect(items[1]["type"] == .string("function_call"))
+            #expect(items[1]["call_id"] == .string(call.id))
+            #expect(items[2]["type"] == .string("function_call_output"))
+            #expect(items[2]["call_id"] == .string(call.id))
+        }
+    }
+    #endif
+
     private func body(model: String = "deepseek-flash", level: String?) throws -> [String: Any] {
         let provider = OpenAIProvider(baseURL: URL(string: "https://example.com")!, apiKey: "k")
         let request = ChatRequest(
